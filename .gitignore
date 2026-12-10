@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+serve.log
+.ruff_cache/
+.DS_Store
