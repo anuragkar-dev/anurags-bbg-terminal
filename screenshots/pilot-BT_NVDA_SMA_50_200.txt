@@ -1,0 +1,549 @@
+COMMANDS  (case-insensitive, type in the top command line, Enter to run)
+  <TICKER> GP              price chart, daily candles + SMA50 / SMA200
+  <TICKER> DES             company description
+  <TICKER> FA              financials (annual income / balance / cash flow)
+  <TICKER> CN              company news (yfinance, EDGAR filings fallback)
+  WEI                      world equity indices
+  ECO                      economic calendar (FRED key required)
+  BT <TICKER> SMA <F> <S>  backtest SMA crossover over 10y
+                           0.1% fee + 0.1% slippage, next-bar fills,
+                           last 30% out-of-sample only
+  WORLD                    world panel (indices, futures, FX, 10y, BTC, ETH)
+  HELP                     this list
+  Q / QUIT                 exit
+Default ticker: NVDA.  Examples: NVDA GP, AAPL DES, BT NVDA SMA 50 200
+
+Loading WORLD panel (60s refresh)...
+
+> NVDA GP
+GP NVDA  --  last 127.51  chg -4.00%  SMA50 186.94  SMA200 200.53  [yfinance]  
+2025-12-10 to 2026-12-10
+                           |#oo|                                            
+  |    |oo         |   oo|#o#  oo                                           
+  #o  ## oo      |##o#oooo|     oo#o+++++++                                 
+  |o###    oo  |##|  #+++++++++++  o#oo##o #oo+++++++++++                   
+#o ++|+++++++ooo+++++               #o|| oo# ooo||       +++++              
++++                           *****************oooo***********+++++******   
+                       *******                 |  oo|              +++++ ***
+                                                   oo                   +++ 
+                                                   oo                      +
+                                                     #o#                    
+                                                     #o#|o     o            
+                                                      | #o| |  o|   |       
+                                                        #|oooo |o  #oo      
+                                                        #  |oo  |#o# o#     
+                                                              o  #|    o    
+                                                              o        |||#|
+                                                              o         #o#o
+                                                              |             
+hi 243.37                             lo 124.50
+  # up candle   o down candle   | wick   + SMA50   * SMA200
+WORLD  --  indices / futures / FX / 10y / crypto  (60s refresh)
+Name                     Price    Chg %  Source
+S&P 500               7,130.35   -1.76%  yfinance
+Dow                  49,639.06   -2.16%  yfinance
+Nasdaq               23,661.10   -1.67%  yfinance
+Russell 2000          2,683.29   -1.89%  yfinance
+S&P 500 Fut           7,138.25   -1.73%  yfinance
+Nasdaq Fut           26,402.25   -1.79%  yfinance
+EUR/USD                   1.08   -0.66%  yfinance
+GBP/USD                   1.29   -0.55%  yfinance
+USD/JPY                 161.60   +0.54%  yfinance
+US 10Y Yield              4.93   -0.04%  yfinance
+BTC/USD              47,601.61   -5.59%  yfinance
+ETH/USD               1,469.38   -2.66%  yfinance
+
+> NVDA DES
+DES NVDA -- NVIDIA Corporation
+Sector: Technology  |  Industry: Semiconductors
+Market cap: 3077052039168  |  Employees: 42000
+Website: https://www.nvidia.com  |  HQ: Santa Clara CA United States
+
+NVIDIA Corporation operates as a data center scale AI infrastructure company in 
+the United States, Taiwan, China, Hong Kong, Europe, and internationally. It 
+operates through Compute & Networking, and Graphics segments. The Compute & 
+Networking segment provides data center accelerated computing and networking 
+platforms and artificial intelligence solutions and software, and automotive 
+platforms and autonomous and electric vehicle solutions, including software. The
+Graphics segment offers GeForce GPUs for gaming and PCs; Quadro/NVIDIA RTX GPUs 
+for enterprise workstation graphics. The company's products are used in gaming, 
+professional visualization, data center, and automotive markets. It sells its 
+products to original equipment manufacturers, original device manufacturers, 
+system integrators and distributors, independent software vendors, cloud service
+providers, add-in board manufacturers, distributors, automotive manufacturers 
+and tier-1 automotive suppliers, and other ecosystem participants. It has a 
+collaboration with Cisco to develop Ultra-Dense Small Form Factor Pluggable 
+(USFP), a high-density optical module pluggable transceiver. It has a 
+collaboration with ChipAgents to develop Build-A-Chip-Bench, a benchmark for AI 
+agents carrying chip design tasks and The Company has a strategic alliance with 
+MediaTek to build the next generations of AI computing platforms. NVIDIA 
+Corporation was incorporated in 1993 and is headquartered in Santa Clara, 
+California.
+
+> NVDA FA
+FA NVDA -- annual financials [yfinance]
+
+-- Income statement --
+                                                              2026-01-31    
+2025-01-31    2024-01-31    2023-01-31  2022-01-31
+Tax Effect Of Unusual Items                                 0.000000e+00  
+0.000000e+00  0.000000e+00 -3.486681e+08         NaN
+Tax Rate For Calcs                                          1.511700e-01  
+1.326490e-01  1.200000e-01  2.577000e-01         NaN
+Normalized EBITDA                                           1.445520e+11  
+8.613700e+10  3.558300e+10  7.339000e+09         NaN
+Total Unusual Items                                                  NaN  
+0.000000e+00  0.000000e+00 -1.353000e+09         0.0
+Total Unusual Items Excluding Goodwill                               NaN  
+0.000000e+00  0.000000e+00 -1.353000e+09         0.0
+Net Income From Continuing Operation Net Minority Interest  1.200670e+11  
+7.288000e+10  2.976000e+10  4.368000e+09         NaN
+Reconciled Depreciation                                     2.843000e+09  
+1.864000e+09  1.508000e+09  1.543000e+09         NaN
+Reconciled Cost Of Revenue                                  6.247500e+10  
+3.263900e+10  1.662100e+10  1.161800e+10         NaN
+EBIT                                                        1.417090e+11  
+8.427300e+10  3.407500e+10  4.443000e+09         NaN
+Net Interest Income                                         2.041000e+09  
+1.539000e+09  6.090000e+08  5.000000e+06         NaN
+Interest Expense                                            2.590000e+08  
+2.470000e+08  2.570000e+08  2.620000e+08         NaN
+Interest Income                                             2.300000e+09  
+1.786000e+09  8.660000e+08  2.670000e+08         NaN
+Normalized Income                                           1.200670e+11  
+7.288000e+10  2.976000e+10  5.372332e+09         NaN
+Net Income From Continuing And Discontinued Operation       1.200670e+11  
+7.288000e+10  2.976000e+10  4.368000e+09         NaN
+Total Expenses                                              8.555100e+10  
+4.904400e+10  2.795000e+10  2.139700e+10         NaN
+Total Operating Income As Reported                          1.303870e+11  
+8.145300e+10  3.297200e+10  4.224000e+09         NaN
+Diluted NI Availto Com Stockholders                         1.200670e+11  
+7.288000e+10  2.976000e+10  4.368000e+09         NaN
+Net Income Common Stockholders                              1.200670e+11  
+7.288000e+10  2.976000e+10  4.368000e+09         NaN
+Net Income                                                  1.200670e+11  
+7.288000e+10  2.976000e+10  4.368000e+09         NaN
+Net Income Including Noncontrolling Interests               1.200670e+11  
+7.288000e+10  2.976000e+10  4.368000e+09         NaN
+Net Income Continuous Operations                            1.200670e+11  
+7.288000e+10  2.976000e+10  4.368000e+09         NaN
+Tax Provision                                               2.138300e+10  
+1.114600e+10  4.058000e+09 -1.870000e+08         NaN
+Pretax Income                                               1.414500e+11  
+8.402600e+10  3.381800e+10  4.181000e+09         NaN
+Other Income Expense                                        9.022000e+09  
+1.034000e+09  2.370000e+08 -1.401000e+09         NaN
+Other Non Operating Income Expenses                         9.022000e+09  
+1.034000e+09  2.370000e+08 -4.800000e+07         NaN
+Special Income Charges                                               NaN  
+0.000000e+00  0.000000e+00 -1.353000e+09         0.0
+Restructuring And Mergern Acquisition                                NaN  
+0.000000e+00  0.000000e+00  1.353000e+09         0.0
+Net Non Operating Interest Income Expense                   2.041000e+09  
+1.539000e+09  6.090000e+08  5.000000e+06         NaN
+Interest Expense Non Operating                              2.590000e+08  
+2.470000e+08  2.570000e+08  2.620000e+08         NaN
+Interest Income Non Operating                               2.300000e+09  
+1.786000e+09  8.660000e+08  2.670000e+08         NaN
+Operating Income                                            1.303870e+11  
+8.145300e+10  3.297200e+10  5.577000e+09         NaN
+Operating Expense                                           2.307600e+10  
+1.640500e+10  1.132900e+10  9.779000e+09         NaN
+Research And Development                                    1.849700e+10  
+1.291400e+10  8.675000e+09  7.339000e+09         NaN
+Selling General And Administration                          4.579000e+09  
+3.491000e+09  2.654000e+09  2.440000e+09         NaN
+Gross Profit                                                1.534630e+11  
+9.785800e+10  4.430100e+10  1.535600e+10         NaN
+Cost Of Revenue                                             6.247500e+10  
+3.263900e+10  1.662100e+10  1.161800e+10         NaN
+Operating Revenue                                           2.159380e+11  
+1.304970e+11  6.092200e+10  2.697400e+10         NaN
+
+-- Balance sheet --
+                                                       2026-01-31    2025-01-31 
+2024-01-31    2023-01-31    2022-01-31
+Ordinary Shares Number                               2.430400e+10  2.447700e+10 
+2.464000e+10  2.466137e+10           NaN
+Share Issued                                         2.430400e+10  2.447700e+10 
+2.464000e+10  2.466137e+10           NaN
+Net Debt                                                      NaN           NaN 
+2.429000e+09  7.564000e+09  8.956000e+09
+Total Debt                                           1.104000e+10  9.982000e+09 
+1.105600e+10  1.203100e+10           NaN
+Tangible Book Value                                  1.331550e+11  7.333200e+10 
+3.743600e+10  1.605300e+10           NaN
+Invested Capital                                     1.657610e+11  8.779000e+10 
+5.268700e+10  3.305400e+10           NaN
+Working Capital                                      9.344200e+10  6.207900e+10 
+3.371400e+10  1.651000e+10           NaN
+Net Tangible Assets                                  1.331550e+11  7.333200e+10 
+3.743600e+10  1.605300e+10           NaN
+Capital Lease Obligations                            2.572000e+09  1.519000e+09 
+1.347000e+09  1.078000e+09           NaN
+Common Stock Equity                                  1.572930e+11  7.932700e+10 
+4.297800e+10  2.210100e+10           NaN
+Total Capitalization                                 1.647620e+11  8.779000e+10 
+5.143700e+10  3.180400e+10           NaN
+Total Equity Gross Minority Interest                 1.572930e+11  7.932700e+10 
+4.297800e+10  2.210100e+10           NaN
+Stockholders Equity                                  1.572930e+11  7.932700e+10 
+4.297800e+10  2.210100e+10           NaN
+Gains Losses Not Affecting Retained Earnings         1.780000e+08  2.800000e+07 
+2.700000e+07 -4.300000e+07           NaN
+Other Equity Adjustments                             1.780000e+08  2.800000e+07 
+2.700000e+07 -4.300000e+07           NaN
+Treasury Stock                                                NaN           NaN 
+NaN           NaN  0.000000e+00
+Retained Earnings                                    1.469730e+11  6.803800e+10 
+2.981700e+10  1.017100e+10           NaN
+Additional Paid In Capital                           1.011800e+10  1.123700e+10 
+1.310900e+10  1.197100e+10           NaN
+Capital Stock                                        2.400000e+07  2.400000e+07 
+2.500000e+07  2.000000e+06           NaN
+Common Stock                                         2.400000e+07  2.400000e+07 
+2.500000e+07  2.000000e+06           NaN
+Preferred Stock                                      0.000000e+00  0.000000e+00 
+0.000000e+00  0.000000e+00           NaN
+Total Liabilities Net Minority Interest              4.951000e+10  3.227400e+10 
+2.275000e+10  1.908100e+10           NaN
+Total Non Current Liabilities Net Minority Interest  1.734700e+10  1.422700e+10 
+1.211900e+10  1.251800e+10           NaN
+Other Non Current Liabilities                        3.810000e+08  1.950000e+08 
+6.500000e+07  6.300000e+07           NaN
+Tradeand Other Payables Non Current                  3.958000e+09  2.188000e+09 
+1.441000e+09  1.385000e+09           NaN
+Non Current Deferred Liabilities                     2.967000e+09  1.862000e+09 
+1.035000e+09  4.650000e+08           NaN
+Non Current Deferred Revenue                         1.193000e+09  9.760000e+08 
+5.730000e+08  2.180000e+08           NaN
+Non Current Deferred Taxes Liabilities               1.774000e+09  8.860000e+08 
+4.620000e+08  2.470000e+08           NaN
+Long Term Debt And Capital Lease Obligation          1.004100e+10  9.982000e+09 
+9.578000e+09  1.060500e+10           NaN
+Long Term Capital Lease Obligation                   2.572000e+09  1.519000e+09 
+1.119000e+09  9.020000e+08           NaN
+Long Term Debt                                       7.469000e+09  8.463000e+09 
+8.459000e+09  9.703000e+09           NaN
+Current Liabilities                                  3.216300e+10  1.804700e+10 
+1.063100e+10  6.563000e+09           NaN
+Other Current Liabilities                            1.373000e+09  8.970000e+08 
+1.990000e+08  6.900000e+07           NaN
+Current Deferred Liabilities                         1.379000e+09  8.370000e+08 
+7.640000e+08  3.540000e+08           NaN
+Current Deferred Revenue                             1.379000e+09  8.370000e+08 
+7.640000e+08  3.540000e+08           NaN
+Current Debt And Capital Lease Obligation            9.990000e+08  2.880000e+08 
+1.478000e+09  1.426000e+09           NaN
+Current Capital Lease Obligation                              NaN  2.880000e+08 
+2.280000e+08  1.760000e+08  1.440000e+08
+Current Debt                                         9.990000e+08           NaN 
+1.250000e+09  1.250000e+09           NaN
+Other Current Borrowings                             9.990000e+08           NaN 
+1.250000e+09  1.250000e+09           NaN
+Current Provisions                                   2.807000e+09  1.290000e+09 
+4.150000e+08  1.080000e+08           NaN
+Payables And Accrued Expenses                        2.560500e+10  1.502300e+10 
+7.775000e+09  4.606000e+09           NaN
+Current Accrued Expenses                             1.312400e+10  7.832000e+09 
+4.780000e+09  2.946000e+09           NaN
+Payables                                             1.248100e+10  7.191000e+09 
+2.995000e+09  1.660000e+09           NaN
+Total Tax Payable                                    2.669000e+09  8.810000e+08 
+2.960000e+08  4.670000e+08           NaN
+Accounts Payable                                     9.812000e+09  6.310000e+09 
+2.699000e+09  1.193000e+09           NaN
+Total Assets                                         2.068030e+11  1.116010e+11 
+6.572800e+10  4.118200e+10           NaN
+Total Non Current Assets                             8.119800e+10  3.147500e+10 
+2.138300e+10  1.810900e+10           NaN
+Other Non Current Assets                             8.301000e+09  3.038000e+09 
+3.570000e+08  1.450000e+08           NaN
+Non Current Prepaid Assets                                    NaN  2.087000e+09 
+2.822000e+09  3.376000e+09  3.509000e+09
+Non Current Deferred Assets                          1.325800e+10  1.097900e+10 
+6.081000e+09  3.396000e+09           NaN
+Non Current Deferred Taxes Assets                    1.325800e+10  1.097900e+10 
+6.081000e+09  3.396000e+09           NaN
+Non Current Accounts Receivable                               NaN  7.500000e+08 
+NaN           NaN           NaN
+Investments And Advances                             2.225100e+10  3.387000e+09 
+1.321000e+09  2.990000e+08           NaN
+Other Investments                                             NaN           NaN 
+1.546000e+09  2.990000e+08  2.660000e+08
+Investmentin Financial Assets                        2.225100e+10  3.387000e+09 
+1.321000e+09           NaN           NaN
+Available For Sale Securities                        2.225100e+10  3.387000e+09 
+1.321000e+09           NaN           NaN
+Goodwill And Other Intangible Assets                 2.413800e+10  5.995000e+09 
+5.542000e+09  6.048000e+09           NaN
+Other Intangible Assets                              3.306000e+09  8.070000e+08 
+1.112000e+09  1.676000e+09           NaN
+Goodwill                                             2.083200e+10  5.188000e+09 
+4.430000e+09  4.372000e+09           NaN
+Net PPE                                              1.325000e+10  8.076000e+09 
+5.260000e+09  4.845000e+09           NaN
+Accumulated Depreciation                            -6.587000e+09 -4.401000e+09 
+-3.509000e+09 -2.694000e+09           NaN
+Gross PPE                                            1.983700e+10  1.247700e+10 
+8.769000e+09  7.539000e+09           NaN
+Construction In Progress                             6.830000e+08  5.290000e+08 
+1.890000e+08  3.820000e+08           NaN
+Other Properties                                     2.867000e+09  1.793000e+09 
+1.346000e+09  1.038000e+09           NaN
+Machinery Furniture Equipment                        1.261900e+10  7.568000e+09 
+5.200000e+09  4.303000e+09           NaN
+Buildings And Improvements                           2.891000e+09  2.076000e+09 
+1.816000e+09  1.598000e+09           NaN
+Land And Improvements                                7.770000e+08  5.110000e+08 
+2.180000e+08  2.180000e+08           NaN
+Properties                                           0.000000e+00  0.000000e+00 
+0.000000e+00  0.000000e+00           NaN
+Current Assets                                       1.256050e+11  8.012600e+10 
+4.434500e+10  2.307300e+10           NaN
+Other Current Assets                                 3.180000e+09  3.771000e+09 
+3.080000e+09  7.910000e+08           NaN
+Prepaid Assets                                                NaN           NaN 
+NaN           NaN  3.660000e+08
+Inventory                                            2.140300e+10  1.008000e+10 
+5.282000e+09  5.159000e+09           NaN
+Finished Goods                                       8.774000e+09  3.273000e+09 
+2.058000e+09  2.263000e+09           NaN
+Work In Process                                      8.822000e+09  3.399000e+09 
+1.505000e+09  4.660000e+08           NaN
+Raw Materials                                        3.807000e+09  3.408000e+09 
+1.719000e+09  2.430000e+09           NaN
+Receivables                                          3.846600e+10  2.306500e+10 
+9.999000e+09  3.827000e+09           NaN
+Accounts Receivable                                  3.846600e+10  2.306500e+10 
+9.999000e+09  3.827000e+09           NaN
+Cash Cash Equivalents And Short Term Investments     6.255600e+10  4.321000e+10 
+2.598400e+10  1.329600e+10           NaN
+Other Short Term Investments                         5.195100e+10  3.462100e+10 
+1.870400e+10  9.907000e+09           NaN
+Cash And Cash Equivalents                            1.060500e+10  8.589000e+09 
+7.280000e+09  3.389000e+09           NaN
+
+-- Cash flow --
+                                                  2026-01-31    2025-01-31    
+2024-01-31    2023-01-31    2022-01-31
+Free Cash Flow                                  9.667600e+10  6.085300e+10  
+2.702100e+10  3.808000e+09           NaN
+Repurchase Of Capital Stock                    -4.008600e+10 -3.370600e+10 
+-9.533000e+09 -1.003900e+10           NaN
+Repayment Of Debt                               0.000000e+00 -1.250000e+09 
+-1.250000e+09  0.000000e+00           NaN
+Issuance Of Debt                                         NaN           NaN  
+0.000000e+00  0.000000e+00  4.977000e+09
+Capital Expenditure                            -6.042000e+09 -3.236000e+09 
+-1.069000e+09 -1.833000e+09           NaN
+Interest Paid Supplemental Data                          NaN  2.460000e+08  
+2.520000e+08  2.540000e+08  2.460000e+08
+Income Tax Paid Supplemental Data               2.028800e+10  1.511800e+10  
+6.549000e+09  1.404000e+09           NaN
+End Cash Position                               1.060500e+10  8.589000e+09  
+7.280000e+09  3.389000e+09           NaN
+Beginning Cash Position                         8.589000e+09  7.280000e+09  
+3.389000e+09  1.990000e+09           NaN
+Changes In Cash                                 2.016000e+09  1.309000e+09  
+3.891000e+09  1.399000e+09           NaN
+Financing Cash Flow                            -4.847400e+10 -4.235900e+10 
+-1.363300e+10 -1.161700e+10           NaN
+Cash Flow From Continuing Financing Activities -4.847400e+10 -4.235900e+10 
+-1.363300e+10 -1.161700e+10           NaN
+Net Other Financing Charges                    -8.058000e+09 -7.059000e+09 
+-2.858000e+09 -1.535000e+09           NaN
+Proceeds From Stock Option Exercised            6.440000e+08  4.900000e+08  
+4.030000e+08  3.550000e+08           NaN
+Cash Dividends Paid                            -9.740000e+08 -8.340000e+08 
+-3.950000e+08 -3.980000e+08           NaN
+Common Stock Dividend Paid                     -9.740000e+08 -8.340000e+08 
+-3.950000e+08 -3.980000e+08           NaN
+Net Common Stock Issuance                      -4.008600e+10 -3.370600e+10 
+-9.533000e+09 -1.003900e+10           NaN
+Common Stock Payments                          -4.008600e+10 -3.370600e+10 
+-9.533000e+09 -1.003900e+10           NaN
+Net Issuance Payments Of Debt                   0.000000e+00 -1.250000e+09 
+-1.250000e+09  0.000000e+00           NaN
+Net Long Term Debt Issuance                     0.000000e+00 -1.250000e+09 
+-1.250000e+09  0.000000e+00           NaN
+Long Term Debt Payments                         0.000000e+00 -1.250000e+09 
+-1.250000e+09  0.000000e+00           NaN
+Long Term Debt Issuance                                  NaN           NaN  
+0.000000e+00  0.000000e+00  4.977000e+09
+Investing Cash Flow                            -5.222800e+10 -2.042100e+10 
+-1.056600e+10  7.375000e+09           NaN
+Cash Flow From Continuing Investing Activities -5.222800e+10 -2.042100e+10 
+-1.056600e+10  7.375000e+09           NaN
+Net Other Investing Changes                              NaN  2.200000e+07 
+-1.240000e+08           NaN           NaN
+Net Investment Purchase And Sale               -3.165100e+10 -1.620000e+10 
+-9.290000e+09  9.257000e+09           NaN
+Sale Of Investment                              2.646700e+10  1.186100e+10  
+9.783000e+09  2.123900e+10           NaN
+Purchase Of Investment                         -5.811800e+10 -2.806100e+10 
+-1.907300e+10 -1.198200e+10           NaN
+Net Business Purchase And Sale                 -1.453500e+10 -1.007000e+09 
+-8.300000e+07 -4.900000e+07           NaN
+Purchase Of Business                           -1.453500e+10 -1.007000e+09 
+-8.300000e+07 -4.900000e+07           NaN
+Net PPE Purchase And Sale                      -6.042000e+09 -3.236000e+09 
+-1.069000e+09 -1.833000e+09           NaN
+Purchase Of PPE                                -6.042000e+09 -3.236000e+09 
+-1.069000e+09 -1.833000e+09           NaN
+Operating Cash Flow                             1.027180e+11  6.408900e+10  
+2.809000e+10  5.641000e+09           NaN
+Cash Flow From Continuing Operating Activities  1.027180e+11  6.408900e+10  
+2.809000e+10  5.640000e+09           NaN
+Change In Working Capital                      -1.594900e+10 -9.383000e+09 
+-3.722000e+09 -2.207000e+09           NaN
+Change In Other Current Liabilities             1.844000e+09  1.221000e+09  
+5.140000e+08  2.520000e+08           NaN
+Change In Payables And Accrued Expense          8.353000e+09  7.635000e+09  
+3.556000e+09  7.900000e+08           NaN
+Change In Accrued Expense                       5.257000e+09  4.278000e+09  
+2.025000e+09  1.341000e+09           NaN
+Change In Payable                               3.096000e+09  3.357000e+09  
+1.531000e+09 -5.510000e+08           NaN
+Change In Account Payable                       3.096000e+09  3.357000e+09  
+1.531000e+09 -5.510000e+08           NaN
+Change In Prepaid Assets                        5.770000e+08 -3.950000e+08 
+-1.522000e+09 -1.517000e+09           NaN
+Change In Inventory                            -1.132400e+10 -4.781000e+09 
+-9.800000e+07 -2.554000e+09           NaN
+Change In Receivables                          -1.539900e+10 -1.306300e+10 
+-6.172000e+09  8.220000e+08           NaN
+Changes In Account Receivables                 -1.539900e+10 -1.306300e+10 
+-6.172000e+09  8.220000e+08           NaN
+Other Non Cash Items                           -2.870000e+08 -5.020000e+08 
+-2.780000e+08  1.347000e+09           NaN
+Stock Based Compensation                        6.386000e+09  4.737000e+09  
+3.549000e+09  2.709000e+09           NaN
+Deferred Tax                                   -1.424000e+09 -4.477000e+09 
+-2.489000e+09 -2.164000e+09           NaN
+Deferred Income Tax                            -1.424000e+09 -4.477000e+09 
+-2.489000e+09 -2.164000e+09           NaN
+Depreciation Amortization Depletion             2.843000e+09  1.864000e+09  
+1.508000e+09  1.543000e+09           NaN
+Depreciation And Amortization                   2.843000e+09  1.864000e+09  
+1.508000e+09  1.543000e+09           NaN
+Amortization Cash Flow                                   NaN           NaN  
+6.140000e+08  6.990000e+08  5.630000e+08
+Amortization Of Intangibles                              NaN           NaN  
+6.140000e+08  6.990000e+08  5.630000e+08
+Depreciation                                             NaN           NaN  
+8.940000e+08  8.440000e+08  6.110000e+08
+Operating Gains Losses                         -8.918000e+09 -1.030000e+09 
+-2.380000e+08  4.500000e+07           NaN
+Gain Loss On Investment Securities             -8.918000e+09 -1.030000e+09 
+-2.380000e+08  4.500000e+07           NaN
+Net Income From Continuing Operations           1.200670e+11  7.288000e+10  
+2.976000e+10  4.368000e+09           NaN
+
+> NVDA CN
+CN NVDA -- latest headlines [yfinance]
+1. Stock market today: CPI report weighs on Dow, Nasdaq sinks with Jensen 
+Huang's congressional hearing in focus  (Yahoo Finance)
+   https://finance.yahoo.com/markets/live/stock-market-today-cpi-report-weighs-o
+n-dow-nasdaq-sinks-with-jensen-huangs-congressional-hearing-in-focus-161819073.h
+tml
+2. Nscale begins 'managed ramp-down' at data center Anthropic promised $45B 
+toward  (Yahoo Finance)
+   https://finance.yahoo.com/technology/article/nscale-begins-managed-ramp-down-
+at-data-center-anthropic-promised-45b-toward-160310846.html
+3. Key takeaways from Nvidia's delayed 10-Q SEC filing  (Yahoo Finance Video)
+   https://finance.yahoo.com/video/key-takeaways-from-nvidias-delayed-10-q-sec-f
+iling-154641972.html
+4. Neoclouds and chip stocks decline as market digests AI financing concerns, 
+hawkish Fed signals  (Yahoo Finance)
+   https://finance.yahoo.com/markets/article/chip-stock-declines-as-market-diges
+ts-hawkish-fed-133138667.html
+5. Decoding the Fed rate decision, and Sozzi's bottom lines for Nvidia and 
+Broadcom  (Yahoo Finance Video)
+   https://finance.yahoo.com/video/decoding-the-fed-rate-decision-and-sozzis-bot
+tom-lines-for-nvidia-and-broadcom-151028190.html
+6. Huang's third appearance before lawmakers Thursday will be different from the
+first two. Why? It's classified.  (Yahoo Finance)
+   https://finance.yahoo.com/markets/article/huangs-third-appearance-before-lawm
+akers-thursday-will-be-different-from-the-first-two-why-its-classified-125342612
+.html
+7. Nvidia, AMD, and now Broadcom show how much demand there is just to run AI  
+(Yahoo Finance)
+   https://finance.yahoo.com/technology/article/nvidia-amd-and-now-broadcom-show
+-how-much-demand-there-is-just-to-run-ai-144521547.html
+8. Jensen Huang's $1 salary & other details from Nvidia's delayed 10-Q filing  
+(Yahoo Finance Video)
+   https://finance.yahoo.com/video/jensen-huangs-1-salary--other-details-from-nv
+idias-delayed-10-q-filing-140924291.html
+9. Jensen Huang's House Intelligence hearing: how Nvidia got here, and the 
+security-clearance question lawmakers may ask  (Yahoo Finance)
+   https://finance.yahoo.com/markets/article/jensen-huangs-house-intelligence-he
+aring-how-nvidia-got-here-and-the-security-clearance-question-lawmakers-may-ask-
+134708144.html
+10. Nvidia just put a giant warning label on its own stock  (Yahoo Finance)
+   https://finance.yahoo.com/markets/article/nvidia-just-put-a-giant-warning-lab
+el-on-its-own-stock-110535507.html
+WORLD  --  indices / futures / FX / 10y / crypto  (60s refresh)
+Name                     Price    Chg %  Source
+S&P 500               7,121.25   -1.89%  yfinance
+Dow                  49,574.88   -2.29%  yfinance
+Nasdaq               23,633.59   -1.79%  yfinance
+Russell 2000          2,682.28   -1.92%  yfinance
+S&P 500 Fut           7,139.25   -1.72%  yfinance
+Nasdaq Fut           26,413.00   -1.75%  yfinance
+EUR/USD                   1.08   -0.66%  yfinance
+GBP/USD                   1.29   -0.56%  yfinance
+USD/JPY                 161.57   +0.52%  yfinance
+US 10Y Yield              4.94   +0.00%  yfinance
+BTC/USD              47,485.00   -5.82%  yfinance
+ETH/USD               1,466.08   -2.88%  yfinance
+
+> WEI
+WORLD  --  indices / futures / FX / 10y / crypto  (60s refresh)
+Name                     Price    Chg %  Source
+S&P 500               7,121.25   -1.89%  yfinance
+Dow                  49,574.88   -2.29%  yfinance
+Nasdaq               23,633.59   -1.79%  yfinance
+Russell 2000          2,682.28   -1.92%  yfinance
+S&P 500 Fut           7,139.25   -1.72%  yfinance
+Nasdaq Fut           26,413.00   -1.75%  yfinance
+EUR/USD                   1.08   -0.66%  yfinance
+GBP/USD                   1.29   -0.56%  yfinance
+USD/JPY                 161.57   +0.52%  yfinance
+US 10Y Yield              4.94   +0.00%  yfinance
+BTC/USD              47,485.00   -5.82%  yfinance
+ETH/USD               1,466.08   -2.88%  yfinance
+
+> ECO
+ECO -- economic calendar  [FRED (no key)]
+FRED_API_KEY is not set.
+Set it to load the FRED releases calendar:
+  export FRED_API_KEY=<your key>
+No events are shown rather than invented ones.
+
+> BT NVDA SMA 50 200
+BT NVDA SMA 50 200 -- running (10y, 0.1% fee+slippage, next-bar fills, last 30% 
+OOS)...
+BT NVDA SMA 50/200  2016-12-12 to 2026-12-10  (2513 bars, 8 trades, split 
+2023-12-08, source: yfinance, vectorbt available: True)
+IN-SAMPLE (first 70%):
+  Rule:     CAGR +45.32%  MDD -37.59%  Sharpe 1.14  TotRet +1260.79%
+  Buy&Hold: CAGR +54.43%  MDD -66.36%  Sharpe 1.12  TotRet +1980.41%
+OUT-OF-SAMPLE (last 30%):
+  Rule:     CAGR +33.17%  MDD -47.53%  Sharpe 0.83  TotRet +136.60%
+  Buy&Hold: CAGR +38.70%  MDD -47.53%  Sharpe 0.89  TotRet +167.36%
+WORLD  --  indices / futures / FX / 10y / crypto  (60s refresh)
+Name                     Price    Chg %  Source
+S&P 500               7,114.65   -1.98%  yfinance
+Dow                  49,523.06   -2.39%  yfinance
+Nasdaq               23,607.32   -1.90%  yfinance
+Russell 2000          2,681.90   -1.94%  yfinance
+S&P 500 Fut           7,138.50   -1.73%  yfinance
+Nasdaq Fut           26,408.50   -1.77%  yfinance
+EUR/USD                   1.08   -0.64%  yfinance
+GBP/USD                   1.29   -0.56%  yfinance
+USD/JPY                 161.53   +0.50%  yfinance
+US 10Y Yield              4.94   +0.04%  yfinance
+BTC/USD              47,466.32   -5.86%  yfinance
+ETH/USD               1,464.47   -2.99%  yfinance
