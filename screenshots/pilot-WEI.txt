@@ -1,8 +1,20 @@
 COMMANDS  (case-insensitive, type in the top command line, Enter to run)
-  <TICKER> GP              price chart, daily candles + SMA50 / SMA200
-  <TICKER> DES             company description
+  <TICKER> GP              price chart: real candles + volume + SMA20/50/200
+                           + technicals strip (SMA, RSI-14, MACD, Bollinger,
+                           52w high, 1M/3M, rel volume, ATR)
+  <TICKER> GF              fundamentals graph: revenue / net income / EPS /
+                           margins (quarterly, annual if unavailable)
+  <TICKER> KPI             company-specific metrics (Qualtrim/Fiscal.ai style):
+                           UBER insurance reserves, gross bookings, trips,
+                           MAPC, take rate; AMZN AWS/ads; META Reality Labs;
+                           NVDA Data Center/Gaming; GOOG YouTube/Cloud;
+                           AVGO segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
+  <TICKER> DES             company description, market data, short interest
+                           (Nasdaq) + daily short volume (FINRA)
   <TICKER> FA              financials (annual income / balance / cash flow)
-  <TICKER> CN              company news (yfinance, EDGAR filings fallback)
+  <TICKER> CN              company news, Bloomberg CN layout
+  <TICKER> ANR             analyst recommendations & ratings
+  <TICKER> HCP             daily price changes (last 10 sessions)
   WEI                      world equity indices
   ECO                      economic calendar (FRED key required)
   BT <TICKER> SMA <F> <S>  backtest SMA crossover over 10y
@@ -11,54 +23,49 @@ COMMANDS  (case-insensitive, type in the top command line, Enter to run)
   WORLD                    world panel (indices, futures, FX, 10y, BTC, ETH)
   HELP                     this list
   Q / QUIT                 exit
-Default ticker: NVDA.  Examples: NVDA GP, AAPL DES, BT NVDA SMA 50 200
+Default ticker: NVDA.  Examples: NVDA GP, NVDA GF, AAPL DES, BT NVDA SMA 50 200
 
 Loading WORLD panel (60s refresh)...
 
 > NVDA GP
-GP NVDA  --  last 127.51  chg -4.00%  SMA50 186.94  SMA200 200.53  [yfinance]  
-2025-12-10 to 2026-12-10
-                           |#oo|                                            
-  |    |oo         |   oo|#o#  oo                                           
-  #o  ## oo      |##o#oooo|     oo#o+++++++                                 
-  |o###    oo  |##|  #+++++++++++  o#oo##o #oo+++++++++++                   
-#o ++|+++++++ooo+++++               #o|| oo# ooo||       +++++              
-+++                           *****************oooo***********+++++******   
-                       *******                 |  oo|              +++++ ***
-                                                   oo                   +++ 
-                                                   oo                      +
-                                                     #o#                    
-                                                     #o#|o     o            
-                                                      | #o| |  o|   |       
-                                                        #|oooo |o  #oo      
-                                                        #  |oo  |#o# o#     
-                                                              o  #|    o    
-                                                              o        |||#|
-                                                              o         #o#o
-                                                              |             
-hi 243.37                             lo 124.50
-  # up candle   o down candle   | wick   + SMA50   * SMA200
-WORLD  --  indices / futures / FX / 10y / crypto  (60s refresh)
-Name                     Price    Chg %  Source
-S&P 500               7,130.35   -1.76%  yfinance
-Dow                  49,639.06   -2.16%  yfinance
-Nasdaq               23,661.10   -1.67%  yfinance
-Russell 2000          2,683.29   -1.89%  yfinance
-S&P 500 Fut           7,138.25   -1.73%  yfinance
-Nasdaq Fut           26,402.25   -1.79%  yfinance
-EUR/USD                   1.08   -0.66%  yfinance
-GBP/USD                   1.29   -0.55%  yfinance
-USD/JPY                 161.60   +0.54%  yfinance
-US 10Y Yield              4.93   -0.04%  yfinance
-BTC/USD              47,601.61   -5.59%  yfinance
-ETH/USD               1,469.38   -2.66%  yfinance
+GP NVDA  --  126.42  chg -4.83%  [yfinance]  2025-12-10 to 2026-12-10
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/nvda-gp.png
+TECHNICALS  (why each one matters, in one line)
+  SMA 20/50/200   147.68 / 186.92 / 200.53    -- price below all three: 
+downtrend; the trend filter for every trade idea
+  50 vs 200       SMA50 below SMA200          -- death cross 9 sessions ago 
+(2026-11-27): the long-trend regime just flipped
+  Dist to SMA200  -37.0%                      -- how stretched price is vs the 
+long trend; far below = washed out
+  RSI(14)         31.3 (neutral)              -- momentum gauge; <30 oversold, 
+>70 overbought, extremes mark turns
+  MACD daily      -15.12 / sig -14.76 (hist -0.36)-- daily momentum: histogram 
+>0 means momentum is building up
+  MACD weekly     -17.00 / sig -6.04 (hist -10.96)-- weekly trend check: daily 
+signals only count if weekly agrees
+  Bollinger %B    0.08  (+3.4% vs lower band) -- %B near 0 = price riding the 
+lower band, stretched down
+  Williams %R     -96 (oversold)              -- short-term washout gauge; under
+-80 = sellers exhausted
+  CCI(20)         -134 (oversold)             -- trend-exhaustion gauge; under 
+-100 = stretched to the downside
+  52w high        -47.2% vs 239.24            -- drawdown from the high: how 
+much has already been given back
+  1M / 3M return  -25.1% / -42.1%             -- short-term momentum: is the 
+tape actually turning, or just bouncing
+  Rel volume      0.6x 20d avg                -- participation: a move on >1.5x 
+volume is real, on thin volume it is noise
+  ATR(14)         8.3% of price               -- expected daily swing: size the 
+position off this, not off vibes
+
 
 > NVDA DES
-DES NVDA -- NVIDIA Corporation
-Sector: Technology  |  Industry: Semiconductors
-Market cap: 3077052039168  |  Employees: 42000
-Website: https://www.nvidia.com  |  HQ: Santa Clara CA United States
+NVDA NMS NVIDIA Corporation
+126.46  -6.36 (-4.79%)  Vol 204M  O 130.77  H 132.89  L 125.41  At 15:24 ET
 
+DESCRIPTION
 NVIDIA Corporation operates as a data center scale AI infrastructure company in 
 the United States, Taiwan, China, Hong Kong, Europe, and internationally. It 
 operates through Compute & Networking, and Graphics segments. The Compute & 
@@ -79,6 +86,120 @@ agents carrying chip design tasks and The Company has a strategic alliance with
 MediaTek to build the next generations of AI computing platforms. NVIDIA 
 Corporation was incorporated in 1993 and is headquartered in Santa Clara, 
 California.
+
+COMPANY INFORMATION
+  Address               2788 San Tomas Expressway, Santa Clara, CA, 95051, 
+United States
+  Phone                 408 486 2000
+  Website               https://www.nvidia.com
+  Employees             42,000
+  Sector                Technology
+  Industry              Semiconductors
+  Country               United States
+  Fiscal year end       January 31
+
+MARKET DATA
+  Market cap            3,053.63B
+  Shares outstanding    24,147,000,000
+  Float                 23,188,284,580
+  52-week high / low    243.37 / 124.50
+  Beta                  2.32
+  Dividend yield        77.00%
+  Trailing P/E          13.28
+  Forward P/E           7.59
+  Average volume        205M
+
+SHORT INTEREST
+  Shares short          333,748,482
+  % of float            1.44%
+  Days to cover         1.0
+  Avg daily volume      397,322,858
+  Prior settlement      11/13/2026: 305,326,286  (+9.3%)
+  [Nasdaq, settlement 11/30/2026 — twice-monthly, lags ~2 weeks, not live]
+
+SHORT VOLUME (DAILY)
+  Short volume          24,298,351
+  Short exempt volume   341,906
+  Total volume          107,722,647
+  Short % of volume     22.6%
+  [FINRA daily short sale file, 2026-12-09 — 1-day-lag flow data (shares shorted
+that day), not the outstanding short position]
+
+Suggested Functions
+  GP  Price chart with candles + technicals
+  GF  Fundamentals graph
+  KPI  Company-specific metrics
+  FA  Financials: income / balance / cash flow
+  CN  Company news, Bloomberg CN layout
+  ANR  Get analyst recommendations & ratings
+  HCP  Follow a security's daily price changes
+
+
+> UBER KPI
+KPI UBER -- company-specific metrics (SEC EDGAR XBRL + MD&A)...
+KPI UBER  --  company-specific metrics (Qualtrim / Fiscal.ai style)
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/uber-kpi.png
+KPI UBER -- latest values
+  Insurance reserves                             $13.71B  (+15.4% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Gross bookings                                 $59.82B  (+20.3% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR MD&A (10-K/10-Q)]
+  Trips                                            4.06B  (+15.6% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR MD&A (10-K/10-Q)]
+  Monthly active platform consumers               215.0M  (+13.8% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR MD&A (10-K/10-Q)]
+  Take rate (revenue / gross bookings)             24.7%  (-8.8% YoY, quarterly,
+2026-09-30)  [SEC EDGAR XBRL + MD&A]
+
+> NVDA KPI
+KPI NVDA -- company-specific metrics (SEC EDGAR XBRL + MD&A)...
+KPI NVDA  --  company-specific metrics (Qualtrim / Fiscal.ai style)
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/nvda-kpi.png
+KPI NVDA -- latest values
+  Data Center revenue                           $107.61B  (+110.1% YoY, 
+quarterly, 2026-10-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Gaming revenue                                  $3.73B  (+46.5% YoY, 
+quarterly, 2026-01-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Professional Visualization revenue              $1.32B  (+158.5% YoY, 
+quarterly, 2026-01-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Automotive revenue                             $604.0M  (+6.0% YoY, quarterly,
+2026-01-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+
+> AMZN KPI
+KPI AMZN -- company-specific metrics (SEC EDGAR XBRL + MD&A)...
+KPI AMZN  --  company-specific metrics (Qualtrim / Fiscal.ai style)
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/amzn-kpi.png
+KPI AMZN -- latest values
+  AWS net sales                                  $45.98B  (+39.3% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  AWS operating income                           $17.77B  (+55.4% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Advertising services revenue                   $68.64B  (+22.1% YoY, annual, 
+2025-12-31)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Online stores revenue                          $68.47B  (+1.6% YoY, quarterly,
+2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Third-party seller services revenue            $46.49B  (+9.4% YoY, quarterly,
+2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Subscription services revenue                  $14.01B  (+11.4% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+
+> NVDA GF
+GF NVDA  --  fundamentals graph  [yfinance]
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/nvda-gf.png
+GF NVDA -- latest quarterly period (2026-07-31)
+  Revenue     96.22B  (prev +17.9%)
+  Net income  59.69B  (prev +2.3%)
+  Net margin  62.0%
+  Gross margin 75.0%
+  Trailing EPS 9.52 (current, yfinance info)
 
 > NVDA FA
 FA NVDA -- annual financials [yfinance]
@@ -442,75 +563,106 @@ Net Income From Continuing Operations           1.200670e+11  7.288000e+10
 2.976000e+10  4.368000e+09           NaN
 
 > NVDA CN
-CN NVDA -- latest headlines [yfinance]
-1. Stock market today: CPI report weighs on Dow, Nasdaq sinks with Jensen 
-Huang's congressional hearing in focus  (Yahoo Finance)
-   https://finance.yahoo.com/markets/live/stock-market-today-cpi-report-weighs-o
-n-dow-nasdaq-sinks-with-jensen-huangs-congressional-hearing-in-focus-161819073.h
-tml
-2. Nscale begins 'managed ramp-down' at data center Anthropic promised $45B 
-toward  (Yahoo Finance)
-   https://finance.yahoo.com/technology/article/nscale-begins-managed-ramp-down-
-at-data-center-anthropic-promised-45b-toward-160310846.html
-3. Key takeaways from Nvidia's delayed 10-Q SEC filing  (Yahoo Finance Video)
-   https://finance.yahoo.com/video/key-takeaways-from-nvidias-delayed-10-q-sec-f
-iling-154641972.html
-4. Neoclouds and chip stocks decline as market digests AI financing concerns, 
-hawkish Fed signals  (Yahoo Finance)
-   https://finance.yahoo.com/markets/article/chip-stock-declines-as-market-diges
-ts-hawkish-fed-133138667.html
-5. Decoding the Fed rate decision, and Sozzi's bottom lines for Nvidia and 
-Broadcom  (Yahoo Finance Video)
-   https://finance.yahoo.com/video/decoding-the-fed-rate-decision-and-sozzis-bot
-tom-lines-for-nvidia-and-broadcom-151028190.html
-6. Huang's third appearance before lawmakers Thursday will be different from the
-first two. Why? It's classified.  (Yahoo Finance)
-   https://finance.yahoo.com/markets/article/huangs-third-appearance-before-lawm
-akers-thursday-will-be-different-from-the-first-two-why-its-classified-125342612
-.html
-7. Nvidia, AMD, and now Broadcom show how much demand there is just to run AI  
-(Yahoo Finance)
-   https://finance.yahoo.com/technology/article/nvidia-amd-and-now-broadcom-show
--how-much-demand-there-is-just-to-run-ai-144521547.html
-8. Jensen Huang's $1 salary & other details from Nvidia's delayed 10-Q filing  
-(Yahoo Finance Video)
-   https://finance.yahoo.com/video/jensen-huangs-1-salary--other-details-from-nv
-idias-delayed-10-q-filing-140924291.html
-9. Jensen Huang's House Intelligence hearing: how Nvidia got here, and the 
-security-clearance question lawmakers may ask  (Yahoo Finance)
+NVDA NMS NVIDIA Corporation
+126.46  -4.78%  Vol 205M  O 130.77  H 132.89  L 125.41  At 15:28 ET
+
+ Search News  Actions  Custom Searches  Translate  Key Themes 
+
+See What's New in CN  --  top stories first, then everything in time order
+
+CN NVDA -- Top Ranked News  [yfinance]
+1) Nvidia CEO Huang lays out sweeping export controls in statement to House 
+Intelligence Committee            YF 13:55
+   https://finance.yahoo.com/technology/article/nvidia-ceo-huang-lays-out-sweepi
+ng-export-controls-in-statement-to-house-intelligence-committee-191504873.html
+2) Stock market sell-off wipes $1.5 trillion off Wall Street as Nvidia sinks to 
+November low                  YF 12:52
+   https://finance.yahoo.com/markets/article/stock-market-sell-off-wipes-15-tril
+lion-off-wall-street-as-nvidia-sinks-to-november-low-185226768.html
+3) What lawmakers may ask Jensen Huang at his classified hearing — starting with
+his security clearance       YF 08:47
    https://finance.yahoo.com/markets/article/jensen-huangs-house-intelligence-he
 aring-how-nvidia-got-here-and-the-security-clearance-question-lawmakers-may-ask-
 134708144.html
-10. Nvidia just put a giant warning label on its own stock  (Yahoo Finance)
-   https://finance.yahoo.com/markets/article/nvidia-just-put-a-giant-warning-lab
-el-on-its-own-stock-110535507.html
-WORLD  --  indices / futures / FX / 10y / crypto  (60s refresh)
-Name                     Price    Chg %  Source
-S&P 500               7,121.25   -1.89%  yfinance
-Dow                  49,574.88   -2.29%  yfinance
-Nasdaq               23,633.59   -1.79%  yfinance
-Russell 2000          2,682.28   -1.92%  yfinance
-S&P 500 Fut           7,139.25   -1.72%  yfinance
-Nasdaq Fut           26,413.00   -1.75%  yfinance
-EUR/USD                   1.08   -0.66%  yfinance
-GBP/USD                   1.29   -0.56%  yfinance
-USD/JPY                 161.57   +0.52%  yfinance
-US 10Y Yield              4.94   +0.00%  yfinance
-BTC/USD              47,485.00   -5.82%  yfinance
-ETH/USD               1,466.08   -2.88%  yfinance
+4) Nscale begins 'managed ramp-down' at data center Anthropic promised $45B 
+toward                            YF 11:03
+   https://finance.yahoo.com/technology/article/nscale-begins-managed-ramp-down-
+at-data-center-anthropic-promised-45b-toward-160310846.html
+
+CN NVDA -- Time Ordered News  [yfinance]
+1) Nvidia CEO Huang lays out sweeping export controls in statement to House 
+Intelligence Committee            YF 13:55
+   https://finance.yahoo.com/technology/article/nvidia-ceo-huang-lays-out-sweepi
+ng-export-controls-in-statement-to-house-intelligence-committee-191504873.html
+2) Stock market sell-off wipes $1.5 trillion off Wall Street as Nvidia sinks to 
+November low                  YF 12:52
+   https://finance.yahoo.com/markets/article/stock-market-sell-off-wipes-15-tril
+lion-off-wall-street-as-nvidia-sinks-to-november-low-185226768.html
+3) Nscale begins 'managed ramp-down' at data center Anthropic promised $45B 
+toward                            YF 11:03
+   https://finance.yahoo.com/technology/article/nscale-begins-managed-ramp-down-
+at-data-center-anthropic-promised-45b-toward-160310846.html
+4) Key takeaways from Nvidia's delayed 10-Q SEC filing                          
+YF 10:46
+   https://finance.yahoo.com/video/key-takeaways-from-nvidias-delayed-10-q-sec-f
+iling-154641972.html
+5) Decoding the Fed rate decision, and Sozzi's bottom lines for Nvidia and 
+Broadcom                           YF 10:10
+   https://finance.yahoo.com/video/decoding-the-fed-rate-decision-and-sozzis-bot
+tom-lines-for-nvidia-and-broadcom-151028190.html
+6) Nvidia, AMD, and now Broadcom show how much demand there is just to run AI   
+YF 09:45
+   https://finance.yahoo.com/technology/article/nvidia-amd-and-now-broadcom-show
+-how-much-demand-there-is-just-to-run-ai-144521547.html
+7) Core CPI rises, Federal Reserve hikes rates, Nvidia cuts Huang pay to just $1
+YF 09:41
+   https://finance.yahoo.com/video/core-cpi-rises-federal-reserve-hikes-rates-nv
+idia-cuts-huang-pay-to-just-1-144104538.html
+8) Jensen Huang's $1 salary & other details from Nvidia's delayed 10-Q filing   
+YF 09:09
+   https://finance.yahoo.com/video/jensen-huangs-1-salary--other-details-from-nv
+idias-delayed-10-q-filing-140924291.html
+9) What lawmakers may ask Jensen Huang at his classified hearing — starting with
+his security clearance       YF 08:47
+   https://finance.yahoo.com/markets/article/jensen-huangs-house-intelligence-he
+aring-how-nvidia-got-here-and-the-security-clearance-question-lawmakers-may-ask-
+134708144.html
+10) Neoclouds and chip stocks decline as market digests AI financing concerns, 
+hawkish Fed signals            YF 08:31
+    https://finance.yahoo.com/markets/article/chip-stock-declines-as-market-dige
+sts-hawkish-fed-133138667.html
+
+Suggested Functions
+  ANR  Get analyst recommendations & ratings
+  HCP  Follow a security's daily price changes
+
+
+> NVDA ANR
+ANR NVDA  --  analyst recommendations & ratings
+  Mean recommendation: 1.66 (buy)  across 59 analysts
+  (1 = strong buy, 5 = strong sell; lower is more bullish)
+  Period   StrongBuy   Buy  Hold  Sell StrongSell
+  0m              11    40    12     2          0
+  -1m             11    39    12     2          0
+  -2m             10    49     2     1          0
+  -3m             10    49     2     1          0
+
+
+> NVDA HCP
+HCP NVDA  --  daily price changes, last 10 sessions
+  Date             Close      Chg    Chg %
+  2026-11-27      150.49     +1.19    +0.80%
+  2026-11-30      152.55     +2.06    +1.37%
+  2026-12-01      156.67     +4.12    +2.70%
+  2026-12-02      151.72     -4.95    -3.16%
+  2026-12-03      150.57     -1.15    -0.76%
+  2026-12-04      138.81    -11.76    -7.81%
+  2026-12-07      130.87     -7.94    -5.72%
+  2026-12-08      129.86     -1.01    -0.77%
+  2026-12-09      132.82     +2.96    +2.28%
+  2026-12-10      126.44     -6.38    -4.81%
+
 
 > WEI
 WORLD  --  indices / futures / FX / 10y / crypto  (60s refresh)
 Name                     Price    Chg %  Source
-S&P 500               7,121.25   -1.89%  yfinance
-Dow                  49,574.88   -2.29%  yfinance
-Nasdaq               23,633.59   -1.79%  yfinance
-Russell 2000          2,682.28   -1.92%  yfinance
-S&P 500 Fut           7,139.25   -1.72%  yfinance
-Nasdaq Fut           26,413.00   -1.75%  yfinance
-EUR/USD                   1.08   -0.66%  yfinance
-GBP/USD                   1.29   -0.56%  yfinance
-USD/JPY                 161.57   +0.52%  yfinance
-US 10Y Yield              4.94   +0.00%  yfinance
-BTC/USD              47,485.00   -5.82%  yfinance
-ETH/USD               1,466.08   -2.88%  yfinance

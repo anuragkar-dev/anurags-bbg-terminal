@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anurags-bbg-terminal"
-version = "0.1.0"
+version = "0.2.0"
 description = "A Bloomberg-style terminal in Python (Textual): amber-on-black TUI with charts, news, and SMA backtests. Vibe-coded with Muse from a single prompt; see README for the full original prompt."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,6 +14,8 @@ dependencies = [
     "textual==8.2.8",
     "textual-dev==1.8.0",
     "textual-serve==1.1.3",
+    "textual-image==0.14.4",
+    "Pillow==13.0.0",
     "yfinance==1.8.0",
     "pandas==3.1.2",
     "numpy==2.5.5",

@@ -1,0 +1,190 @@
+COMMANDS  (case-insensitive, type in the top command line, Enter to run)
+  <TICKER> GP              price chart: real candles + volume + SMA20/50/200
+                           + technicals strip (SMA, RSI-14, MACD, Bollinger,
+                           52w high, 1M/3M, rel volume, ATR)
+  <TICKER> GF              fundamentals graph: revenue / net income / EPS /
+                           margins (quarterly, annual if unavailable)
+  <TICKER> KPI             company-specific metrics (Qualtrim/Fiscal.ai style):
+                           UBER insurance reserves, gross bookings, trips,
+                           MAPC, take rate; AMZN AWS/ads; META Reality Labs;
+                           NVDA Data Center/Gaming; GOOG YouTube/Cloud;
+                           AVGO segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
+  <TICKER> DES             company description, market data, short interest
+                           (Nasdaq) + daily short volume (FINRA)
+  <TICKER> FA              financials (annual income / balance / cash flow)
+  <TICKER> CN              company news, Bloomberg CN layout
+  <TICKER> ANR             analyst recommendations & ratings
+  <TICKER> HCP             daily price changes (last 10 sessions)
+  WEI                      world equity indices
+  ECO                      economic calendar (FRED key required)
+  BT <TICKER> SMA <F> <S>  backtest SMA crossover over 10y
+                           0.1% fee + 0.1% slippage, next-bar fills,
+                           last 30% out-of-sample only
+  WORLD                    world panel (indices, futures, FX, 10y, BTC, ETH)
+  HELP                     this list
+  Q / QUIT                 exit
+Default ticker: NVDA.  Examples: NVDA GP, NVDA GF, AAPL DES, BT NVDA SMA 50 200
+
+Loading WORLD panel (60s refresh)...
+
+> NVDA GP
+GP NVDA  --  126.42  chg -4.83%  [yfinance]  2025-12-10 to 2026-12-10
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/nvda-gp.png
+TECHNICALS  (why each one matters, in one line)
+  SMA 20/50/200   147.68 / 186.92 / 200.53    -- price below all three: 
+downtrend; the trend filter for every trade idea
+  50 vs 200       SMA50 below SMA200          -- death cross 9 sessions ago 
+(2026-11-27): the long-trend regime just flipped
+  Dist to SMA200  -37.0%                      -- how stretched price is vs the 
+long trend; far below = washed out
+  RSI(14)         31.3 (neutral)              -- momentum gauge; <30 oversold, 
+>70 overbought, extremes mark turns
+  MACD daily      -15.12 / sig -14.76 (hist -0.36)-- daily momentum: histogram 
+>0 means momentum is building up
+  MACD weekly     -17.00 / sig -6.04 (hist -10.96)-- weekly trend check: daily 
+signals only count if weekly agrees
+  Bollinger %B    0.08  (+3.4% vs lower band) -- %B near 0 = price riding the 
+lower band, stretched down
+  Williams %R     -96 (oversold)              -- short-term washout gauge; under
+-80 = sellers exhausted
+  CCI(20)         -134 (oversold)             -- trend-exhaustion gauge; under 
+-100 = stretched to the downside
+  52w high        -47.2% vs 239.24            -- drawdown from the high: how 
+much has already been given back
+  1M / 3M return  -25.1% / -42.1%             -- short-term momentum: is the 
+tape actually turning, or just bouncing
+  Rel volume      0.6x 20d avg                -- participation: a move on >1.5x 
+volume is real, on thin volume it is noise
+  ATR(14)         8.3% of price               -- expected daily swing: size the 
+position off this, not off vibes
+
+
+> NVDA DES
+NVDA NMS NVIDIA Corporation
+126.46  -6.36 (-4.79%)  Vol 204M  O 130.77  H 132.89  L 125.41  At 15:24 ET
+
+DESCRIPTION
+NVIDIA Corporation operates as a data center scale AI infrastructure company in 
+the United States, Taiwan, China, Hong Kong, Europe, and internationally. It 
+operates through Compute & Networking, and Graphics segments. The Compute & 
+Networking segment provides data center accelerated computing and networking 
+platforms and artificial intelligence solutions and software, and automotive 
+platforms and autonomous and electric vehicle solutions, including software. The
+Graphics segment offers GeForce GPUs for gaming and PCs; Quadro/NVIDIA RTX GPUs 
+for enterprise workstation graphics. The company's products are used in gaming, 
+professional visualization, data center, and automotive markets. It sells its 
+products to original equipment manufacturers, original device manufacturers, 
+system integrators and distributors, independent software vendors, cloud service
+providers, add-in board manufacturers, distributors, automotive manufacturers 
+and tier-1 automotive suppliers, and other ecosystem participants. It has a 
+collaboration with Cisco to develop Ultra-Dense Small Form Factor Pluggable 
+(USFP), a high-density optical module pluggable transceiver. It has a 
+collaboration with ChipAgents to develop Build-A-Chip-Bench, a benchmark for AI 
+agents carrying chip design tasks and The Company has a strategic alliance with 
+MediaTek to build the next generations of AI computing platforms. NVIDIA 
+Corporation was incorporated in 1993 and is headquartered in Santa Clara, 
+California.
+
+COMPANY INFORMATION
+  Address               2788 San Tomas Expressway, Santa Clara, CA, 95051, 
+United States
+  Phone                 408 486 2000
+  Website               https://www.nvidia.com
+  Employees             42,000
+  Sector                Technology
+  Industry              Semiconductors
+  Country               United States
+  Fiscal year end       January 31
+
+MARKET DATA
+  Market cap            3,053.63B
+  Shares outstanding    24,147,000,000
+  Float                 23,188,284,580
+  52-week high / low    243.37 / 124.50
+  Beta                  2.32
+  Dividend yield        77.00%
+  Trailing P/E          13.28
+  Forward P/E           7.59
+  Average volume        205M
+
+SHORT INTEREST
+  Shares short          333,748,482
+  % of float            1.44%
+  Days to cover         1.0
+  Avg daily volume      397,322,858
+  Prior settlement      11/13/2026: 305,326,286  (+9.3%)
+  [Nasdaq, settlement 11/30/2026 — twice-monthly, lags ~2 weeks, not live]
+
+SHORT VOLUME (DAILY)
+  Short volume          24,298,351
+  Short exempt volume   341,906
+  Total volume          107,722,647
+  Short % of volume     22.6%
+  [FINRA daily short sale file, 2026-12-09 — 1-day-lag flow data (shares shorted
+that day), not the outstanding short position]
+
+Suggested Functions
+  GP  Price chart with candles + technicals
+  GF  Fundamentals graph
+  KPI  Company-specific metrics
+  FA  Financials: income / balance / cash flow
+  CN  Company news, Bloomberg CN layout
+  ANR  Get analyst recommendations & ratings
+  HCP  Follow a security's daily price changes
+
+
+> UBER KPI
+KPI UBER -- company-specific metrics (SEC EDGAR XBRL + MD&A)...
+KPI UBER  --  company-specific metrics (Qualtrim / Fiscal.ai style)
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/uber-kpi.png
+KPI UBER -- latest values
+  Insurance reserves                             $13.71B  (+15.4% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Gross bookings                                 $59.82B  (+20.3% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR MD&A (10-K/10-Q)]
+  Trips                                            4.06B  (+15.6% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR MD&A (10-K/10-Q)]
+  Monthly active platform consumers               215.0M  (+13.8% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR MD&A (10-K/10-Q)]
+  Take rate (revenue / gross bookings)             24.7%  (-8.8% YoY, quarterly,
+2026-09-30)  [SEC EDGAR XBRL + MD&A]
+
+> NVDA KPI
+KPI NVDA -- company-specific metrics (SEC EDGAR XBRL + MD&A)...
+KPI NVDA  --  company-specific metrics (Qualtrim / Fiscal.ai style)
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/nvda-kpi.png
+KPI NVDA -- latest values
+  Data Center revenue                           $107.61B  (+110.1% YoY, 
+quarterly, 2026-10-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Gaming revenue                                  $3.73B  (+46.5% YoY, 
+quarterly, 2026-01-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Professional Visualization revenue              $1.32B  (+158.5% YoY, 
+quarterly, 2026-01-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Automotive revenue                             $604.0M  (+6.0% YoY, quarterly,
+2026-01-25)  [SEC EDGAR XBRL (10-K/10-Q)]
+
+> AMZN KPI
+KPI AMZN -- company-specific metrics (SEC EDGAR XBRL + MD&A)...
+KPI AMZN  --  company-specific metrics (Qualtrim / Fiscal.ai style)
+
+Chart PNG: 
+/home/hatch/workspace/bloomberg-terminal-publish/screenshots/amzn-kpi.png
+KPI AMZN -- latest values
+  AWS net sales                                  $45.98B  (+39.3% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  AWS operating income                           $17.77B  (+55.4% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Advertising services revenue                   $68.64B  (+22.1% YoY, annual, 
+2025-12-31)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Online stores revenue                          $68.47B  (+1.6% YoY, quarterly,
+2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Third-party seller services revenue            $46.49B  (+9.4% YoY, quarterly,
+2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]
+  Subscription services revenue                  $14.01B  (+11.4% YoY, 
+quarterly, 2026-09-30)  [SEC EDGAR XBRL (10-K/10-Q)]

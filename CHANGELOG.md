@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.3.0 — 2026-12-10
+
+- New command `KPI`: Qualtrim / Fiscal.ai-style company-specific metrics,
+  one small real matplotlib chart per KPI (max 6), each titled with its
+  latest value + YoY change, plus a compact latest-values table. Data is
+  SEC EDGAR XBRL only (filing inline-XBRL instances for extension concepts
+  and segment facts, company facts API for Adobe RPO, MD&A tables for
+  Uber's untagged metrics) with a yfinance largest-items generic fallback;
+  a KPI with no data is listed as omitted, never invented. Verified:
+  UBER KPI renders all 5 (insurance reserves $13.71B Q3 2026, gross
+  bookings $59.82B, trips 4.06B, MAPC 215M, take rate 24.7%), NVDA KPI
+  renders Data Center / Gaming / ProViz / Automotive, AMZN KPI renders
+  AWS / advertising / online stores / 3P seller / subscription.
+- DES rebuilt to the Bloomberg DES screen: security header (same as CN),
+  description, Company Information (incl. fiscal year end from SEC
+  submissions), Market Data, Nasdaq Short Interest block (shares short,
+  % of float, days to cover, prior settlement + change, settlement date)
+  and FINRA daily Short Volume block (short / exempt / total volume,
+  short % of volume, file date), Suggested Functions footer
+  (GP, GF, KPI, FA, CN, ANR, HCP). Failed short-data sources render as
+  unavailable, never stale numbers. Verified NVDA DES: 333,748,482 shares
+  short, 1.44% of float, 1.0 days to cover, settlement 11/30/2026;
+  Dec 9 short volume 24,298,351 / 107,722,647 = 22.6%.
+- Pinned active-ticker header: once any ticker command runs, the top of
+  the screen shows that ticker's price, $ and % change, refreshing every
+  5 seconds (same yfinance quote fetch CN uses), updating only the header
+  widget. It stays pinned across GP / DES / CN / FA / KPI switches, swaps
+  ticker on a different ticker's command, and is left as-is by non-ticker
+  commands. A failed refresh keeps the last good price with a `[stale]`
+  marker.
+- KPI fixes found by testing: y-axis formatter late-binding closure (every
+  axis formatted as the last series' fmt), YoY now matched by date not
+  index (series with Q4 gaps), Q4 derivation now accepts negative values
+  when the annual value is negative (loss series), generic fallback dedupes
+  near-identical yfinance rows and skips share-count rows.
+- No new dependencies (stdlib regex/urllib only). KPI data cached 24h per
+  ticker in `kpi_cache/`.
+- Headless pilot extended to 14 commands: UBER KPI / NVDA KPI / AMZN KPI,
+  NVDA DES short blocks, header persistence + 5s timer, plus the GP/GF/CN/
+  FA/HELP regression. All pass (see TEST_LOG.md).
+
+## 0.2.0 — 2026-12-10
+
+Bloomberg-look rebuild (the all-amber look and the ASCII chart are gone).
+
+- Palette is now Bloomberg-like: black background, white primary text,
+  yellow sparingly (section titles, security-header price, active tab),
+  orange for news headlines only, green up / red down, blue active tab,
+  thin dark-gray `#333333` borders.
+- GP renders a real matplotlib candlestick chart (green/red candles with
+  wicks, volume bars, SMA20/50/200 overlays), saved as PNG and shown in
+  the TUI with textual-image half-cells. No ASCII chart anywhere.
+- GP carries a technicals strip with only the indicators Anurag uses:
+  SMA 20/50/200, 50-vs-200 cross (event only if flipped in last 20
+  sessions), distance from SMA200, RSI-14, MACD daily + weekly, Bollinger
+  %B, Williams %R / CCI as oversold context only, distance from 52-week
+  high, 1M/3M returns, relative volume, ATR(14) as % of price. Each line
+  carries a one-line why it matters.
+- New command GF: fundamentals graph (quarterly revenue / net income bars,
+  margin lines, latest-values table), same rendering path as GP.
+- CN redesigned to the Bloomberg CN screen: security header, tabs row,
+  Top Ranked News + Time Ordered News, orange headlines with white source
+  code + time columns, "Suggested Functions" footer.
+- New commands ANR (analyst recommendations) and HCP (daily price changes,
+  last 10 sessions).
+- Backtest engine untouched. All 11 commands verified in the headless pilot.
+- New dependencies: textual-image 0.14.4, Pillow 13.0.0.
+
 ## 0.1.0 — 2026-12-09
 
 Initial build.
