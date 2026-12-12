@@ -4,30 +4,49 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anurags-bbg-terminal"
-version = "0.2.0"
+version = "0.4.0"
 description = "A Bloomberg-style terminal in Python (Textual): amber-on-black TUI with charts, news, and SMA backtests. Vibe-coded with Muse from a single prompt; see README for the full original prompt."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Anurag Kar" }]
+# Runtime dependencies only: what main.py actually imports.
+# tzdata: ZoneInfo("America/New_York") on platforms without system
+# tzdata (e.g. Windows). idna is pinned to the version verified
+# installed alongside ccxt (ccxt declares idna==3.18; 3.21 is what
+# was installed and ran -- see README known limitations).
 dependencies = [
     "textual==8.2.8",
-    "textual-dev==1.8.0",
-    "textual-serve==1.1.3",
     "textual-image==0.14.4",
     "Pillow==13.0.0",
     "yfinance==1.8.0",
     "pandas==3.1.2",
     "numpy==2.5.5",
     "matplotlib==3.11.2",
-    "vectorbt==1.2.2",
     "ccxt==4.5.97",
+    "rich==14.3.4",
+    "tzdata==2026.6",
+    "idna==3.21",
+]
+
+[project.optional-dependencies]
+# Browser serving (`textual serve`). Not needed to run the terminal,
+# and it exposes the app with no authentication -- never bind it
+# beyond localhost or tunnel it (see README).
+serve = [
+    "textual-serve==1.1.3",
+    "textual-dev==1.8.0",
+]
+# Installed during the original build / available for experiments.
+# Nothing in main.py imports these; the data path is yfinance +
+# SEC EDGAR + ccxt, and the backtest engine is plain pandas.
+research = [
     "openbb==5.0.0",
     "openbb-core==2.0.1",
-    "rich==14.3.4",
     "scipy==1.18.1",
     "numba==0.68.1",
     "plotly==7.2.0",
+    "vectorbt==1.2.2",
 ]
 
 [project.scripts]
