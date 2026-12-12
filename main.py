@@ -26,19 +26,26 @@ security header, description, company information, market data, Nasdaq
 short interest + FINRA daily short volume.
 
 Data, free only:
-  - Stocks: yfinance direct (OpenBB with the yfinance provider is used
-    only if the `openbb` package is installed and imports cleanly;
-    see README.md for the install outcome on this VM).
+  - Stocks: yfinance direct, Yahoo chart API fallback.
   - Macro: FRED, key optional via env var FRED_API_KEY.
-  - Filings: SEC EDGAR (data.sec.gov) with a proper User-Agent.
-  - Crypto: Binance via ccxt (yfinance BTC-USD/ETH-USD is the primary).
+  - Filings: SEC EDGAR (data.sec.gov). Set SEC_CONTACT_EMAIL to your own
+    contact address; it is sent in the User-Agent to SEC, FRED and FINRA.
+    The placeholder default (you@example.com) may be rejected by SEC.
+  - Crypto: Binance via ccxt when reachable (single-source rows), else
+    yfinance BTC-USD/ETH-USD.
 
 Run:  .venv/bin/python main.py
 Serve: .venv/bin/textual serve main.py   (or: textual serve "main.py")
+  WARNING: textual serve has no app-level authentication. Anyone who can
+  reach the served port gets full command access (outbound fetches on
+  this host, file writes under screenshots/ and kpi_cache/). Never bind
+  it beyond localhost or expose it through a tunnel.
 
 Backtest rule (exact, see backtest_sma()):
-  0.1% fees and 0.1% slippage per trade, fills on the next bar,
-  last 30% of the sample held out for out-of-sample testing only.
+  0.1% fees and 0.1% slippage per side (0.2% per position change),
+  signal on close t, fill at open t+1 (the overnight gap from the
+  signal close to the fill open is not earned), last 30% of the
+  evaluated sample held out for out-of-sample testing only.
   In-sample and out-of-sample are reported separately, rule vs buy & hold,
   with CAGR, max drawdown and Sharpe for each.
 
@@ -52,17 +59,25 @@ carries a one-line why it matters. No indicator is added for decoration.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime as _dt
+import html as _html
 import json
 import math
 import os
 import re
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import matplotlib
+
+matplotlib.use("Agg")  # before any pyplot import anywhere (headless-safe)
 import pandas as pd
 from rich.text import Text
 from textual.app import App
@@ -90,23 +105,233 @@ MUTED = "#AAAAAA"
 
 DEFAULT_TICKER = "NVDA"
 SCREENSHOTS_DIR = Path(__file__).resolve().parent / "screenshots"
+_SESSION_ID = uuid.uuid4().hex[:8]
 
 # ---------------------------------------------------------------- data layer
 
-SEC_UA = "Anurag Bloomberg-Terminal anuragkar970@gmail.com"
-EDGAR_HEADERS = {"User-Agent": SEC_UA, "Accept": "application/json", "Host": "data.sec.gov"}
+
+def _contact_email() -> str:
+    return os.environ.get("SEC_CONTACT_EMAIL", "").strip() or "you@example.com"
+
+
+def _sec_ua() -> str:
+    """Honest User-Agent with the operator's own contact address.
+    Set SEC_CONTACT_EMAIL; the placeholder may be rejected by SEC."""
+    return f"AnuragTerminal/0.3 (contact: {_contact_email()})"
+
+
+SEC_UA = _sec_ua()  # snapshot for compatibility; prefer _sec_ua()
+HONEST_UA = SEC_UA
+
+
+def _edgar_headers(host: str | None = None) -> dict:
+    h = {"User-Agent": _sec_ua(), "Accept": "application/json"}
+    if host:
+        h["Host"] = host
+    return h
+
+
+EDGAR_HEADERS = _edgar_headers("data.sec.gov")
+
+# Ticker whitelist: checked before any filesystem path or URL is built
+# from user input (path traversal / URL injection guard).
+_TICKER_RE = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,14}")
+
+
+def _valid_ticker(ticker) -> bool:
+    return isinstance(ticker, str) and _TICKER_RE.fullmatch(ticker.upper()) is not None
+
+
+def _normalize_ticker(ticker: str, sink: str) -> str:
+    """Per-sink share-class form: Yahoo uses BRK-B, SEC/Nasdaq/FINRA
+    use BRK.B. Index/future/FX symbols (^GSPC, ES=F, EURUSD=X) pass
+    through unchanged for Yahoo."""
+    t = str(ticker).upper().strip()
+    if sink == "yahoo":
+        if t.startswith("^") or "=" in t:
+            return t
+        return t.replace(".", "-")
+    if sink in ("sec", "nasdaq", "finra"):
+        return t.replace("-", ".")
+    return t
+
+
+def _fnum(x):
+    """float(x) if finite, else None. Guards untyped yfinance values."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+# Bounded, status-checked HTTP reads (no unbounded r.read() anywhere).
+_MAX_JSON_BYTES = 50 * 1024 * 1024
+_MAX_HTML_BYTES = 30 * 1024 * 1024
+_MAX_TEXT_BYTES = 10 * 1024 * 1024
+
+
+def _read_capped(resp, max_bytes: int) -> bytes:
+    status = getattr(resp, "status", 200)
+    if status != 200:
+        raise urllib.error.HTTPError(getattr(resp, "url", ""), status, "non-200", None, None)
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"response exceeds {max_bytes} byte cap")
+    return data
+
+
+def _fetch_bytes(url, headers=None, timeout=20, max_bytes=_MAX_TEXT_BYTES) -> bytes:
+    req = urllib.request.Request(url, headers=headers or {"User-Agent": _sec_ua()})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return _read_capped(r, max_bytes)
+
+
+def _fetch_json(url, headers=None, timeout=20, max_bytes=_MAX_JSON_BYTES):
+    return json.loads(_fetch_bytes(url, headers, timeout, max_bytes).decode("utf-8", "ignore"))
+
+
+# SEC fair-access throttling: serialize SEC requests, minimum interval,
+# bounded backoff on 429/503. A 429 after retries raises, and callers
+# mark the result partial instead of caching it as complete.
+_SEC_LOCK = threading.Lock()
+_SEC_LAST = [0.0]
+_SEC_MIN_INTERVAL = 0.12
+
+
+def _sec_fetch_bytes(url, timeout=30, max_bytes=_MAX_HTML_BYTES) -> bytes:
+    host = urllib.parse.urlparse(url).hostname
+    headers = _edgar_headers(host if host == "data.sec.gov" else None)
+    delay = 1.0
+    for attempt in range(4):
+        with _SEC_LOCK:
+            wait = _SEC_MIN_INTERVAL - (time.monotonic() - _SEC_LAST[0])
+            if wait > 0:
+                time.sleep(wait)
+            _SEC_LAST[0] = time.monotonic()
+        try:
+            return _fetch_bytes(url, headers, timeout, max_bytes)
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503) and attempt < 3:
+                retry_after = _fnum((e.headers or {}).get("Retry-After")) if e.headers else None
+                time.sleep(min(retry_after or delay, 30.0))
+                delay *= 2
+                continue
+            raise
+    raise RuntimeError("SEC request failed after retries")  # pragma: no cover
+
+
+def _sec_fetch_json(url, timeout=30):
+    return json.loads(_sec_fetch_bytes(url, timeout, _MAX_JSON_BYTES).decode("utf-8", "ignore"))
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{_SESSION_ID}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(json.dumps(payload))
+    os.replace(tmp, path)
+
+
+# v3: FC rows keep the earliest filing (point-in-time) instead of the
+# latest comparative, and the NVDA KPI taxonomy changed; v2 caches
+# would serve the broken valuation/KPI series for up to 24h.
+_CACHE_SCHEMA = 3
+_NEGATIVE_TTL_SECONDS = 300
+
+
+def _load_cache(path: Path, ticker: str, ttl: float, validate):
+    """Validated cache read: schema version, ticker match, sane
+    timestamp (future timestamps rejected), TTL (short negative TTL
+    for partial results), and payload shape. Returns data or None."""
+    try:
+        cached = json.loads(path.read_text())
+        if not isinstance(cached, dict) or cached.get("schema") != _CACHE_SCHEMA:
+            return None
+        if cached.get("ticker") != ticker:
+            return None
+        fetched_at = _fnum(cached.get("fetched_at"))
+        if fetched_at is None:
+            return None
+        age = time.time() - fetched_at
+        if age < -60:  # future timestamp: never fresh
+            return None
+        stored_ttl = _fnum(cached.get("ttl_seconds")) or ttl
+        if age >= min(ttl, stored_ttl):
+            return None
+        data = cached.get("data")
+        return data if validate(data) else None
+    except Exception:
+        return None
+
+
+def _save_cache(path: Path, ticker: str, data: dict, complete: bool, ttl: float) -> None:
+    try:
+        _atomic_write_json(
+            path,
+            {
+                "schema": _CACHE_SCHEMA,
+                "ticker": ticker,
+                "fetched_at": time.time(),
+                "ttl_seconds": ttl if complete else _NEGATIVE_TTL_SECONDS,
+                "complete": complete,
+                "data": data,
+            },
+        )
+    except Exception:
+        pass
+
+
+def _unique_png(ticker: str, kind: str) -> Path:
+    """Unique screenshot filename per render (concurrent sessions /
+    commands never overwrite each other's chart)."""
+    safe = re.sub(r"[^A-Za-z0-9.\-]", "_", ticker.lower())
+    return SCREENSHOTS_DIR / f"{safe}-{kind}-{_SESSION_ID}-{uuid.uuid4().hex[:6]}.png"
+
+
+_RENDER_LOCK = threading.Lock()
+
+
+def _render_locked(fn):
+    """Serialize matplotlib renders (pyplot global state) and always
+    close figures, including on render failure."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _RENDER_LOCK:
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                try:
+                    import matplotlib.pyplot as plt
+
+                    plt.close("all")
+                except Exception:
+                    pass
+
+    return wrapper
 
 
 def _yf_history(ticker: str, period: str = "1y", interval: str = "1d") -> pd.DataFrame:
-    """Daily history via yfinance, with a Stooq CSV fallback (free, no key).
+    """Daily history via yfinance, Yahoo chart API fallback.
 
     Returns a DataFrame with a DatetimeIndex and columns
-    Open/High/Low/Close/Volume, or an empty DataFrame on failure.
-    The source actually used is attached as df.attrs['source'].
+    Open/High/Low/Close/Volume (plus Adj Close when the source provides
+    it), or an empty DataFrame on failure. The source actually used is
+    attached as df.attrs['source']. Unknown period/interval fails
+    loudly (empty frame, source says why) instead of silently
+    substituting a different range or granularity.
     """
+    periods = {"5d", "1mo", "3mo", "6mo", "1y", "2y", "3y", "5y", "10y", "max"}
+    intervals = {"1d", "1wk", "1mo"}
+    if period not in periods or interval not in intervals:
+        df = pd.DataFrame()
+        df.attrs["source"] = f"none (unsupported period={period!r} interval={interval!r})"
+        return df
+    sym = _normalize_ticker(ticker, "yahoo")
     if yf is not None:
         try:
-            df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
+            df = yf.Ticker(sym).history(period=period, interval=interval, auto_adjust=False)
             if df is not None and not df.empty and "Close" in df.columns:
                 df.attrs["source"] = "yfinance"
                 return df
@@ -115,29 +340,29 @@ def _yf_history(ticker: str, period: str = "1y", interval: str = "1d") -> pd.Dat
     # Fallback: Yahoo chart API directly (same data as yfinance, no crumb
     # dance). Stooq was tried first on this VM and is blocked by a
     # JavaScript browser-verification challenge, so it is not used.
+    # Honest User-Agent (no browser spoofing).
     try:
-        rng = {"5d": "5d", "1y": "1y", "10y": "10y", "max": "max"}.get(period, "1y")
-        sym = urllib.parse.quote(ticker, safe="")
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval=1d"
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+        qsym = urllib.parse.quote(sym, safe="")
+        url = (
+            f"https://query2.finance.yahoo.com/v8/finance/chart/{qsym}"
+            f"?range={period}&interval={interval}"
         )
-        with urllib.request.urlopen(req, timeout=25) as r:
-            payload = json.load(r)
+        payload = _fetch_json(url, {"User-Agent": _sec_ua()}, timeout=25, max_bytes=_MAX_JSON_BYTES)
         result = payload["chart"]["result"][0]
         ts = result["timestamp"]
         q = result["indicators"]["quote"][0]
         idx = pd.to_datetime(ts, unit="s", utc=True).tz_convert("America/New_York")
-        df = pd.DataFrame(
-            {
-                "Open": q["open"],
-                "High": q["high"],
-                "Low": q["low"],
-                "Close": q["close"],
-                "Volume": q["volume"],
-            },
-            index=idx,
-        )
+        cols = {
+            "Open": q["open"],
+            "High": q["high"],
+            "Low": q["low"],
+            "Close": q["close"],
+            "Volume": q["volume"],
+        }
+        adj = (result["indicators"].get("adjclose") or [{}])[0].get("adjclose")
+        if adj is not None and len(adj) == len(ts):
+            cols["Adj Close"] = adj
+        df = pd.DataFrame(cols, index=idx)
         df.index.name = "Date"
         df = df.dropna(subset=["Close"])
         if not df.empty:
@@ -151,16 +376,24 @@ def _yf_history(ticker: str, period: str = "1y", interval: str = "1d") -> pd.Dat
 
 
 def _quote(ticker: str):
-    """(price, prev_close, change_pct, source) for one ticker, or Nones."""
+    """(price, prev_close, change_pct, source). A single valid bar
+    returns its price with prev/chg None. Non-finite or zero previous
+    closes never propagate into a change figure."""
     df = _yf_history(ticker, period="5d")
-    if df.empty:
-        return None, None, None, df.attrs.get("source", "none")
-    close = df["Close"].dropna()
-    if len(close) < 2:
-        return None, None, None, df.attrs.get("source", "yfinance")
+    src = df.attrs.get("source", "none")
+    if df.empty or "Close" not in df.columns:
+        return None, None, None, src
+    close = pd.to_numeric(df["Close"], errors="coerce").dropna()
+    close = close[close.apply(lambda v: math.isfinite(float(v)) and float(v) > 0)]
+    if close.empty:
+        return None, None, None, src
     price = float(close.iloc[-1])
+    if len(close) < 2:
+        return price, None, None, src
     prev = float(close.iloc[-2])
-    return price, prev, (price / prev - 1.0) * 100.0, df.attrs.get("source", "yfinance")
+    if not math.isfinite(prev) or prev == 0:
+        return price, None, None, src
+    return price, prev, (price / prev - 1.0) * 100.0, src
 
 
 WORLD_TICKERS = [
@@ -179,29 +412,53 @@ WORLD_TICKERS = [
 ]
 
 
-def fetch_world() -> list[dict]:
-    """One row per WORLD ticker. Crypto also cross-checked via ccxt/Binance."""
-    rows = []
-    btc_eth = {}
-    try:
-        import ccxt
+_CCXT_STATE = {"failures": 0, "retry_after": 0.0}
 
-        ex = ccxt.binance({"enableRateLimit": True})
-        for sym in ("BTC/USDT", "ETH/USDT"):
-            try:
-                btc_eth[sym] = float(ex.fetch_ticker(sym)["last"])
-            except Exception:
-                pass
-    except Exception:
-        pass
+
+def fetch_world() -> list[dict]:
+    """One row per WORLD ticker. Each row is single-source: crypto
+    price and % change both come from ccxt/Binance (USDT) when it
+    answers, otherwise both from yfinance (USD). Sources are never
+    mixed inside a row. ccxt failures back off exponentially instead
+    of retrying every refresh forever."""
+    crypto = {}
+    if time.monotonic() >= _CCXT_STATE["retry_after"]:
+        try:
+            import ccxt
+
+            ex = ccxt.binance({"enableRateLimit": True, "timeout": 5000})
+            for sym in ("BTC/USDT", "ETH/USDT"):
+                t = ex.fetch_ticker(sym)
+                last, pct = _fnum(t.get("last")), _fnum(t.get("percentage"))
+                if last is None:
+                    raise ValueError("ccxt ticker missing last price")
+                if pct is None:
+                    open_ = _fnum(t.get("open"))
+                    pct = (last / open_ - 1.0) * 100.0 if open_ else None
+                crypto[sym] = (last, pct)
+            _CCXT_STATE["failures"] = 0
+            _CCXT_STATE["retry_after"] = 0.0
+        except Exception:
+            crypto = {}
+            _CCXT_STATE["failures"] += 1
+            backoff = min(60 * (2 ** _CCXT_STATE["failures"]), 1800)
+            _CCXT_STATE["retry_after"] = time.monotonic() + backoff
+    rows = []
     for name, sym in WORLD_TICKERS:
-        price, prev, chg, src = _quote(sym)
-        if sym == "BTC-USD" and btc_eth.get("BTC/USDT"):
-            price = btc_eth["BTC/USDT"]
-            src = "ccxt/binance"
-        if sym == "ETH-USD" and btc_eth.get("ETH/USDT"):
-            price = btc_eth["ETH/USDT"]
-            src = "ccxt/binance"
+        ccxt_sym = {"BTC-USD": "BTC/USDT", "ETH-USD": "ETH/USDT"}.get(sym)
+        if ccxt_sym and ccxt_sym in crypto:
+            price, chg = crypto[ccxt_sym]
+            rows.append(
+                {
+                    "name": name,
+                    "symbol": sym,
+                    "price": price,
+                    "chg_pct": chg,
+                    "source": "ccxt/binance (USDT)",
+                }
+            )
+            continue
+        price, _prev, chg, src = _quote(sym)
         rows.append({"name": name, "symbol": sym, "price": price, "chg_pct": chg, "source": src})
     return rows
 
@@ -221,13 +478,13 @@ def fetch_news(ticker: str) -> tuple[list[dict], str]:
     """Latest headlines for a ticker. yfinance first, EDGAR filings fallback.
 
     Returns (items, source_label). Items are dicts with title/publisher/
-    link/pub (ET datetime or None). Never invents headlines: empty list
-    means 'No headlines returned'. yfinance supplies no delayed flag, so
-    no item is labelled [Delayed] from this source.
+    link/pub (ET datetime or None) and date_only for filing rows (SEC
+    filing dates carry no time; none is invented). Never invents
+    headlines: empty list means 'No headlines returned'.
     """
     if yf is not None:
         try:
-            raw = yf.Ticker(ticker).news or []
+            raw = yf.Ticker(_normalize_ticker(ticker, "yahoo")).news or []
             items = []
             for n in raw:
                 c = n.get("content", n) if isinstance(n, dict) else {}
@@ -241,26 +498,21 @@ def fetch_news(ticker: str) -> tuple[list[dict], str]:
                         or n.get("publisher")
                         or "",
                         "link": (c.get("canonicalUrl", {}) or {}).get("url")
-                        or c.get("clickThroughUrl", {}).get("url")
+                        or (c.get("clickThroughUrl", {}) or {}).get("url")
                         or "",
                         "pub": _parse_pubdate(c.get("pubDate") or c.get("displayTime")),
                         "kind": "news",
+                        "date_only": False,
                     }
                 )
             if items:
                 return items[:15], "yfinance"
         except Exception:
             pass
-    # Fallback: most recent SEC EDGAR filings for the ticker (not news,
-    # labelled as filings by the caller).
     try:
         cik = _ticker_to_cik(ticker)
         if cik:
-            req = urllib.request.Request(
-                f"https://data.sec.gov/submissions/CIK{cik}.json", headers=EDGAR_HEADERS
-            )
-            with urllib.request.urlopen(req, timeout=20) as r:
-                data = json.load(r)
+            data = _sec_fetch_json(f"https://data.sec.gov/submissions/CIK{cik}.json", timeout=20)
             recent = data.get("filings", {}).get("recent", {})
             items = []
             for form, date, acc in zip(
@@ -268,14 +520,23 @@ def fetch_news(ticker: str) -> tuple[list[dict], str]:
                 recent.get("filingDate", []),
                 recent.get("accessionNumber", []),
             ):
+                try:
+                    fdate = _dt.date.fromisoformat(str(date)[:10])
+                except ValueError:
+                    continue
+                acc_q = urllib.parse.quote(str(acc).replace("-", ""), safe="")
                 items.append(
                     {
-                        "title": f"{form} filed {date}",
+                        "title": f"{form} filed {fdate.isoformat()}",
                         "publisher": "SEC EDGAR",
-                        "link": "https://www.sec.gov/Archives/edgar/data/"
-                        f"{int(cik)}/{acc.replace('-', '')}/",
-                        "pub": _parse_pubdate(date),
+                        "link": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_q}/",
+                        # Noon ET on the filing date: ordering only,
+                        # rendered date-only, no invented time.
+                        "pub": _dt.datetime.combine(
+                            fdate, _dt.time(12, 0), tzinfo=ZoneInfo("America/New_York")
+                        ),
                         "kind": "filing",
+                        "date_only": True,
                     }
                 )
                 if len(items) >= 15:
@@ -287,29 +548,40 @@ def fetch_news(ticker: str) -> tuple[list[dict], str]:
     return [], "yfinance (none returned) / EDGAR (none returned)"
 
 
-_CIK_CACHE: dict[str, str | None] = {}
+_CIK_CACHE: dict[str, str] = {}  # successes only; failures never cached
+_CIK_MAP: dict[str, str] | None = None
+_CIK_ALIASES = {"GOOGL": "GOOG"}
 
 
 def _ticker_to_cik(ticker: str):
-    """Resolve a ticker to a 10-digit CIK via SEC's company_tickers.json
-    (cached: the file is fetched at most once per process)."""
-    key = ticker.upper()
+    """Resolve a ticker to a 10-digit CIK via SEC's company_tickers.json.
+    Share-class separators are normalized (BRK.B / BRK-B / BRKB all
+    match), GOOGL aliases to GOOG, and failures are not cached (a
+    transient failure must not poison the process, or other sessions
+    under textual serve, for its whole life)."""
+    global _CIK_MAP
+    key = _normalize_ticker(ticker, "sec")
     if key in _CIK_CACHE:
         return _CIK_CACHE[key]
-    cik = None
     try:
-        req = urllib.request.Request(
-            "https://www.sec.gov/files/company_tickers.json", headers={"User-Agent": SEC_UA}
-        )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.load(r)
-        for v in data.values():
-            if str(v.get("ticker", "")).upper() == key:
+        if _CIK_MAP is None:
+            data = _sec_fetch_json("https://www.sec.gov/files/company_tickers.json", timeout=20)
+            mapping: dict[str, str] = {}
+            for v in data.values():
+                t = str(v.get("ticker", "")).upper()
                 cik = str(v["cik_str"]).zfill(10)
-                break
+                mapping.setdefault(t, cik)
+                mapping.setdefault(re.sub(r"[.\-/]", "", t), cik)
+            _CIK_MAP = mapping
+        cik = (
+            _CIK_MAP.get(key)
+            or _CIK_MAP.get(re.sub(r"[.\-/]", "", key))
+            or _CIK_MAP.get(_CIK_ALIASES.get(key, ""))
+        )
     except Exception:
-        cik = None
-    _CIK_CACHE[key] = cik
+        return None
+    if cik:
+        _CIK_CACHE[key] = cik
     return cik
 
 
@@ -318,16 +590,17 @@ def fetch_description(ticker: str) -> dict:
     info = {}
     if yf is not None:
         try:
-            info = yf.Ticker(ticker).info or {}
+            info = yf.Ticker(_normalize_ticker(ticker, "yahoo")).info or {}
         except Exception:
             info = {}
-    return info
+    return info if isinstance(info, dict) else {}
 
 
 def fetch_financials(ticker: str) -> dict:
-    """Annual + quarterly financials via yfinance (income statement etc.)."""
+    """Annual + quarterly financials via yfinance. The source label is
+    set from the actual outcome, never claimed before the fetch."""
     out = {
-        "source": "yfinance",
+        "source": "none (yfinance unavailable)",
         "income": None,
         "balance": None,
         "cashflow": None,
@@ -335,23 +608,27 @@ def fetch_financials(ticker: str) -> dict:
     }
     if yf is not None:
         try:
-            t = yf.Ticker(ticker)
+            t = yf.Ticker(_normalize_ticker(ticker, "yahoo"))
             out["income"] = t.financials
             out["balance"] = t.balance_sheet
             out["cashflow"] = t.cashflow
             out["quarterly_income"] = t.quarterly_financials
+            got = any(
+                f is not None and not (hasattr(f, "empty") and f.empty)
+                for f in (out["income"], out["balance"], out["cashflow"], out["quarterly_income"])
+            )
+            out["source"] = "yfinance" if got else "yfinance (no financials returned)"
         except Exception:
-            pass
+            out["source"] = "none (yfinance fetch failed)"
     return out
 
 
 def fetch_recommendations(ticker: str):
-    """Analyst recommendation counts by period (strongBuy/buy/hold/sell/
-    strongSell) via yfinance, or None."""
+    """Analyst recommendation counts by period via yfinance, or None."""
     if yf is None:
         return None
     try:
-        rec = yf.Ticker(ticker).recommendations
+        rec = yf.Ticker(_normalize_ticker(ticker, "yahoo")).recommendations
         if rec is None or rec.empty:
             return None
         return rec
@@ -361,8 +638,11 @@ def fetch_recommendations(ticker: str):
 
 def fetch_eco() -> tuple[str, list[str]]:
     """Economic calendar. FRED releases/dates if FRED_API_KEY is set,
-    otherwise a plain statement that the key is required (no invented events).
-    Returns (source_label, lines)."""
+    otherwise a plain statement that the key is required (no invented
+    events). Returns (source_label, lines). Dates are filtered to the
+    next 30 days (ET) and sorted here, whatever the API returns; an
+    unexpected response shape is reported as such, never rendered as
+    'no releases'. The API key is URL-encoded and never echoed."""
     key = os.environ.get("FRED_API_KEY", "").strip()
     if not key:
         return (
@@ -374,23 +654,43 @@ def fetch_eco() -> tuple[str, list[str]]:
                 "No events are shown rather than invented ones.",
             ],
         )
+    today = _dt.datetime.now(ZoneInfo("America/New_York")).date()
+    end = today + _dt.timedelta(days=30)
+    params = urllib.parse.urlencode(
+        {
+            "api_key": key,
+            "file_type": "json",
+            "realtime_start": today.isoformat(),
+            "realtime_end": end.isoformat(),
+            "sort_order": "asc",
+            "limit": "1000",
+        }
+    )
     try:
-        today = _dt.date.today()
-        url = (
-            "https://api.stlouisfed.org/fred/releases/dates"
-            f"?api_key={key}&file_type=json"
-            f"&realtime_start={today.isoformat()}"
-            f"&realtime_end={(today + _dt.timedelta(days=30)).isoformat()}"
+        data = _fetch_json(
+            f"https://api.stlouisfed.org/fred/releases/dates?{params}",
+            {"User-Agent": _sec_ua()},
+            timeout=20,
+            max_bytes=_MAX_JSON_BYTES,
         )
-        req = urllib.request.Request(url, headers={"User-Agent": SEC_UA})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.load(r)
-        lines = []
-        for d in data.get("release_dates", [])[:20]:
-            lines.append(f"{d.get('date')}  {d.get('release_name', '')}")
-        return ("FRED releases/dates", lines or ["No releases in the next 30 days."])
-    except Exception as e:
-        return ("FRED (error)", [f"FRED request failed: {e}"])
+    except Exception:
+        return ("FRED (error)", ["FRED request failed (details withheld; check key/network)."])
+    rows = data.get("release_dates") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return ("FRED (unexpected shape)", ["FRED response had no release_dates list."])
+    dated = []
+    for d in rows:
+        if not isinstance(d, dict):
+            continue
+        try:
+            day = _dt.date.fromisoformat(str(d.get("date"))[:10])
+        except ValueError:
+            continue
+        if today <= day <= end:
+            dated.append((day, str(d.get("release_name", ""))))
+    dated.sort()
+    lines = [f"{day.isoformat()}  {name}" for day, name in dated[:20]]
+    return ("FRED releases/dates", lines or ["No releases in the next 30 days."])
 
 
 # ---------------------------------------------------------------- short data
@@ -398,6 +698,9 @@ def fetch_eco() -> tuple[str, list[str]]:
 # this VM on Dec 10, 2026. Never invented: a failed source renders its
 # block as unavailable, never a stale or guessed number.
 
+# Nasdaq's unofficial API rejects honest User-Agents, so a browser UA
+# is kept here only. Reliability/ToS risk: a 403/429 or shape change
+# breaks DES short interest (yfinance fallback then applies).
 NASDAQ_SI_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
     "Accept": "application/json",
@@ -405,115 +708,144 @@ NASDAQ_SI_HEADERS = {
 
 
 def _parse_int(s):
+    """int from '1,234', '1,234.0', 1234; None for 'N/A' etc."""
     if s is None:
         return None
-    try:
-        return int(str(s).replace(",", "").strip())
-    except ValueError:
-        return None
+    v = _fnum(str(s).replace(",", "").strip())
+    return int(v) if v is not None else None
 
 
 def fetch_short_interest(ticker: str):
     """Nasdaq short interest: twice-monthly settlements, lags ~2 weeks.
-    Returns {'latest': {...}, 'prior': {...}, 'source': 'Nasdaq'} or None.
-    Rows are newest-first: settlementDate, interest, avgDailyShareVolume,
-    daysToCover. Never presented as live."""
+    Returns {'latest': {...}, 'prior': {...}, 'source': 'Nasdaq'} or
+    None. Rows are sorted by parsed settlement date (newest first)
+    here, never assumed to arrive in order. Never presented as live."""
     try:
-        req = urllib.request.Request(
-            f"https://api.nasdaq.com/api/quote/{ticker}/short-interest",
-            headers=NASDAQ_SI_HEADERS,
+        sym = urllib.parse.quote(_normalize_ticker(ticker, "nasdaq"), safe="")
+        data = _fetch_json(
+            f"https://api.nasdaq.com/api/quote/{sym}/short-interest",
+            NASDAQ_SI_HEADERS,
+            timeout=20,
+            max_bytes=_MAX_JSON_BYTES,
         )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.load(r)
         rows = data.get("data", {}).get("shortInterestTable", {}).get("rows", [])
-        if not rows:
+        if not isinstance(rows, list) or not rows:
             return None
 
         def _row(d):
+            raw_date = str(d.get("settlementDate", ""))
+            parsed = None
+            for fmt in ("%m/%d/%Y", "%Y-%m-%d", "%m-%d-%Y"):
+                try:
+                    parsed = _dt.datetime.strptime(raw_date, fmt).date()
+                    break
+                except ValueError:
+                    continue
             return {
-                "settlement_date": d.get("settlementDate"),
+                "settlement_date": parsed.isoformat() if parsed else raw_date,
+                "_parsed": parsed,
                 "interest": _parse_int(d.get("interest")),
                 "avg_daily_volume": _parse_int(d.get("avgDailyShareVolume")),
-                "days_to_cover": d.get("daysToCover"),
+                "days_to_cover": _fnum(d.get("daysToCover")),
             }
 
-        latest = _row(rows[0])
-        if latest["interest"] is None:
+        parsed_rows = [_row(d) for d in rows if isinstance(d, dict)]
+        parsed_rows = [r for r in parsed_rows if r["interest"] is not None]
+        if not parsed_rows:
             return None
-        prior = _row(rows[1]) if len(rows) > 1 else None
+        parsed_rows.sort(key=lambda r: r["_parsed"] or _dt.date.min, reverse=True)
+        for r in parsed_rows:
+            r.pop("_parsed", None)
+        latest = parsed_rows[0]
+        prior = parsed_rows[1] if len(parsed_rows) > 1 else None
         return {"latest": latest, "prior": prior, "source": "Nasdaq"}
     except Exception:
         return None
 
 
-def fetch_short_volume(ticker: str, max_days_back: int = 5):
+def fetch_short_volume(ticker: str, max_days_back: int = 10):
     """FINRA daily short sale volume (CNMS file), 1-day-lag flow data:
     shares shorted that day, NOT the outstanding short position.
-    Tries the current day, then walks back up to max_days_back calendar
-    days. Returns {'file_date', 'short_volume', 'short_exempt_volume',
-    'total_volume', 'source': 'FINRA'} or None."""
+    Walks back up to max_days_back calendar days (long holiday +
+    publication lag). A malformed matching row continues the walk to
+    older files instead of giving up. Zero total volume yields
+    short_pct=None (n/a), never an invented 0.0%.
+    Returns {'file_date', 'short_volume', 'short_exempt_volume',
+    'total_volume', 'short_pct', 'source': 'FINRA'} or None."""
+    forms = {
+        _normalize_ticker(ticker, "finra"),
+        ticker.upper().replace(".", "/"),
+        ticker.upper().replace(".", "-"),
+        ticker.upper(),
+    }
     today = _dt.datetime.now(ZoneInfo("America/New_York")).date()
     for back in range(max_days_back + 1):
         day = today - _dt.timedelta(days=back)
         datestr = day.strftime("%Y%m%d")
         url = f"https://cdn.finra.org/equity/regsho/daily/CNMSshvol{datestr}.txt"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": SEC_UA})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                text = r.read().decode("utf-8", "ignore")
+            text = _fetch_bytes(
+                url, {"User-Agent": _sec_ua()}, timeout=30, max_bytes=_MAX_TEXT_BYTES
+            ).decode("utf-8", "ignore")
         except Exception:
             continue
         for line in text.splitlines():
             parts = line.split("|")
-            if len(parts) >= 5 and parts[1].upper() == ticker.upper():
-                try:
-                    short_vol = float(parts[2])
-                    short_exempt = float(parts[3])
-                    total_vol = float(parts[4])
-                except ValueError:
-                    return None
-                return {
-                    "file_date": day,
-                    "short_volume": short_vol,
-                    "short_exempt_volume": short_exempt,
-                    "total_volume": total_vol,
-                    "source": "FINRA",
-                }
+            if len(parts) < 5 or parts[1].upper() not in forms:
+                continue  # header/trailer/other symbols
+            short_vol = _fnum(parts[2])
+            short_exempt = _fnum(parts[3])
+            total_vol = _fnum(parts[4])
+            if short_vol is None or total_vol is None:
+                break  # malformed matching row: try an older file
+            return {
+                "file_date": day,
+                "short_volume": short_vol,
+                "short_exempt_volume": short_exempt if short_exempt is not None else 0.0,
+                "total_volume": total_vol,
+                "short_pct": (short_vol / total_vol * 100.0) if total_vol else None,
+                "source": "FINRA",
+            }
     return None
 
 
-def _fiscal_year_end(ticker: str):
-    """Fiscal year end (e.g. 'January 25') from SEC submissions, or None."""
+_SEC_INFO_CACHE: dict[str, dict] = {}
+
+
+def _sec_company_info(ticker: str) -> dict:
+    """SEC submissions header facts (fiscalYearEnd, sic,
+    sicDescription), successes cached, failures not. {} on failure."""
+    key = _normalize_ticker(ticker, "sec")
+    if key in _SEC_INFO_CACHE:
+        return _SEC_INFO_CACHE[key]
     cik = _ticker_to_cik(ticker)
     if not cik:
-        return None
+        return {}
     try:
-        req = urllib.request.Request(
-            f"https://data.sec.gov/submissions/CIK{cik}.json", headers=EDGAR_HEADERS
-        )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.load(r)
-        fye = str(data.get("fiscalYearEnd", ""))
-        if len(fye) == 4 and fye.isdigit():
-            mm, dd = int(fye[:2]), int(fye[2:])
-            months = [
-                "January",
-                "February",
-                "March",
-                "April",
-                "May",
-                "June",
-                "July",
-                "August",
-                "September",
-                "October",
-                "November",
-                "December",
-            ]
-            if 1 <= mm <= 12 and 1 <= dd <= 31:
-                return f"{months[mm - 1]} {dd}"
+        data = _sec_fetch_json(f"https://data.sec.gov/submissions/CIK{cik}.json", timeout=20)
     except Exception:
-        pass
+        return {}
+    info = {
+        "fiscal_year_end": str(data.get("fiscalYearEnd", "")),
+        "sic": str(data.get("sic", "")),
+        "sic_description": str(data.get("sicDescription", "")),
+    }
+    _SEC_INFO_CACHE[key] = info
+    return info
+
+
+def _fiscal_year_end(ticker: str):
+    """Fiscal year end (e.g. '~January 25') from SEC submissions, or
+    None. Validated as a real calendar date; labelled approximate
+    because 52/53-week fiscal years float around the nominal date."""
+    fye = _sec_company_info(ticker).get("fiscal_year_end", "")
+    if len(fye) == 4 and fye.isdigit():
+        mm, dd = int(fye[:2]), int(fye[2:])
+        try:
+            real = _dt.date(2024, mm, dd)  # leap year: Feb 29 is real
+        except ValueError:
+            return None
+        return f"~{real.strftime('%B')} {dd} (52/53-week years may shift)"
     return None
 
 
@@ -533,7 +865,12 @@ def _rsi(close: pd.Series, n: int = 14) -> pd.Series:
     avg_gain = gain.ewm(alpha=1 / n, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1 / n, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, float("nan"))
-    return 100 - (100 / (1 + rs))
+    rsi = 100 - (100 / (1 + rs))
+    # No losses at all is maximum overbought (RSI 100), not NaN; a
+    # perfectly flat series is neutral 50.
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100.0)
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain == 0), 50.0)
+    return rsi
 
 
 def _atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
@@ -565,37 +902,48 @@ def _macd(close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9):
 
 
 def compute_technicals(df: pd.DataFrame) -> dict:
-    """Technicals Anurag uses, from 1y of daily bars. Values are floats or
-    None when there is not enough history. Cross events are reported only
-    if the flip happened within the last 20 sessions."""
+    """Technicals Anurag uses, from daily bars (GP fetches 5y so the
+    weekly MACD and 52-week high have real history). Every input is
+    sliced to the last valid-close date, so all lines describe the
+    same session. Values are floats or None when history is short.
+    Cross events are reported only within the last 20 sessions."""
     out = {"error": None}
-    close = df["Close"].dropna()
-    if len(close) < 50:
-        out["error"] = f"Not enough history ({len(close)} bars) for technicals."
+    close_all = pd.to_numeric(df["Close"], errors="coerce").dropna()
+    close_all = close_all[close_all > 0]
+    if len(close_all) < 50:
+        out["error"] = f"Not enough history ({len(close_all)} bars) for technicals."
         return out
+    last_date = close_all.index[-1]
+    d = df.loc[:last_date].copy()
+    for col in ("Open", "High", "Low", "Close", "Volume"):
+        if col in d.columns:
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+    close = d["Close"].dropna()
+    close = close[close > 0]
     price = float(close.iloc[-1])
     out["price"] = price
-    out["last_date"] = close.index[-1]
+    out["last_date"] = last_date
+    out["bars"] = len(close)
 
     sma = {}
     for n in (20, 50, 200):
-        s = close.rolling(n).mean()
-        sma[n] = float(s.iloc[-1]) if len(close) >= n and pd.notna(s.iloc[-1]) else None
+        s_ = close.rolling(n).mean()
+        sma[n] = float(s_.iloc[-1]) if len(close) >= n and pd.notna(s_.iloc[-1]) else None
     out["sma"] = sma
     out["above_sma"] = {n: (price > v) if v is not None else None for n, v in sma.items()}
 
-    # 50 vs 200: current state + last flip within 20 sessions, if any.
     out["cross"] = None
+    out["sma50_above_200"] = None
+    out["dist_sma200_pct"] = None
     if sma[50] is not None and sma[200] is not None:
-        diff = close.rolling(50).mean() - close.rolling(200).mean()
-        diff = diff.dropna()
+        diff = (close.rolling(50).mean() - close.rolling(200).mean()).dropna()
         out["sma50_above_200"] = bool(diff.iloc[-1] > 0)
         signs = (diff > 0).astype(int)
         flips = signs[signs.diff().fillna(0) != 0]
         if len(flips):
             last_flip_idx = flips.index[-1]
             pos = len(diff) - 1 - diff.index.get_loc(last_flip_idx)
-            if pos <= 20:
+            if pos < 20:  # flip day + today inside a 20-session window
                 out["cross"] = {
                     "type": "golden" if bool(diff.iloc[-1] > 0) else "death",
                     "sessions_ago": int(pos),
@@ -612,10 +960,22 @@ def compute_technicals(df: pd.DataFrame) -> dict:
         if pd.notna(m_hist.iloc[-1])
         else None
     )
-    # Weekly MACD from Friday closes.
+    # Weekly MACD from completed Friday weeks only: the in-progress
+    # week (bin Friday not yet reached) is dropped, not labelled as a
+    # weekly close. Needs >=104 weekly bars so EMA26/9 seed bias is
+    # small; GP's 5y fetch normally provides ~260.
     weekly = close.resample("W-FRI").last().dropna()
+    today = _dt.datetime.now(ZoneInfo("America/New_York")).date()
+    if (
+        len(weekly)
+        and weekly.index[-1].date() >= today
+        and last_date.date() < weekly.index[-1].date()
+    ):
+        weekly = weekly.iloc[:-1]
+        out["macd_weekly_partial_excluded"] = True
     out["macd_weekly"] = None
-    if len(weekly) >= 35:
+    out["macd_weekly_bars"] = len(weekly)
+    if len(weekly) >= 104:
         w_line, w_sig, w_hist = _macd(weekly)
         if pd.notna(w_hist.iloc[-1]):
             out["macd_weekly"] = (
@@ -624,43 +984,54 @@ def compute_technicals(df: pd.DataFrame) -> dict:
                 float(w_hist.iloc[-1]),
             )
 
-    upper = close.rolling(20).mean() + 2 * close.rolling(20).std()
-    lower = close.rolling(20).mean() - 2 * close.rolling(20).std()
+    # Bollinger convention: population std (ddof=0).
+    mid = close.rolling(20).mean()
+    sd = close.rolling(20).std(ddof=0)
+    upper, lower = mid + 2 * sd, mid - 2 * sd
     if pd.notna(upper.iloc[-1]) and pd.notna(lower.iloc[-1]) and upper.iloc[-1] != lower.iloc[-1]:
         out["bollinger_pct_b"] = float(
             (price - float(lower.iloc[-1])) / (float(upper.iloc[-1]) - float(lower.iloc[-1]))
         )
-        out["dist_lower_band_pct"] = (price / float(lower.iloc[-1]) - 1) * 100
+        out["dist_lower_band_pct"] = (
+            (price / float(lower.iloc[-1]) - 1) * 100 if float(lower.iloc[-1]) else None
+        )
     else:
         out["bollinger_pct_b"] = None
         out["dist_lower_band_pct"] = None
 
-    # Williams %R and CCI: oversold context only.
-    wr = _williams_r(df)
-    out["williams_r"] = float(wr.iloc[-1]) if pd.notna(wr.iloc[-1]) else None
-    cci = _cci(df)
-    out["cci"] = float(cci.iloc[-1]) if pd.notna(cci.iloc[-1]) else None
+    wr = _williams_r(d)
+    out["williams_r"] = float(wr.iloc[-1]) if len(wr) and pd.notna(wr.iloc[-1]) else None
+    cci = _cci(d)
+    out["cci"] = float(cci.iloc[-1]) if len(cci) and pd.notna(cci.iloc[-1]) else None
 
-    high52 = float(close.tail(252).max())
-    out["high52"] = high52
-    out["dist_52w_high_pct"] = (price / high52 - 1) * 100
+    # 52-week high is the intraday High over the last 252 bars; with
+    # fewer bars it is labelled by its actual bar count, not "52w".
+    high = d["High"].dropna() if "High" in d.columns else close
+    window = high.tail(252)
+    out["high52"] = float(window.max()) if len(window) else None
+    out["high52_bars"] = len(window)
+    out["dist_52w_high_pct"] = (price / out["high52"] - 1) * 100 if out["high52"] else None
 
     def _ret(days):
-        if len(close) > days:
+        if len(close) > days and float(close.iloc[-1 - days]) > 0:
             return (price / float(close.iloc[-1 - days]) - 1) * 100
         return None
 
     out["ret_1m_pct"] = _ret(21)
     out["ret_3m_pct"] = _ret(63)
 
-    vol = df["Volume"].dropna()
-    if len(vol) >= 21 and float(vol.iloc[-1]) > 0:
-        out["rel_volume"] = float(vol.iloc[-1]) / float(vol.iloc[-21:-1].mean())
-    else:
-        out["rel_volume"] = None
+    out["rel_volume"] = None
+    if "Volume" in d.columns:
+        vol = d["Volume"]
+        if len(vol) >= 21 and pd.notna(vol.iloc[-1]):
+            denom = float(vol.iloc[-21:-1].mean())  # prior 20, excl. today
+            if math.isfinite(denom) and denom > 0:
+                out["rel_volume"] = float(vol.iloc[-1]) / denom
 
-    atr = _atr(df)
-    out["atr_pct"] = float(atr.iloc[-1]) / price * 100 if pd.notna(atr.iloc[-1]) else None
+    atr = _atr(d)
+    out["atr_pct"] = (
+        float(atr.iloc[-1]) / price * 100 if len(atr) and pd.notna(atr.iloc[-1]) and price else None
+    )
     return out
 
 
@@ -685,19 +1056,24 @@ def technicals_text(t: dict) -> Text:
 
     sma = t["sma"]
     sma_vals = " / ".join(f"{sma[n]:,.2f}" if sma[n] is not None else "n/a" for n in (20, 50, 200))
-    above = [n for n in (20, 50, 200) if t["above_sma"].get(n)]
-    below = [n for n in (20, 50, 200) if t["above_sma"].get(n) is False]
-    trend = (
-        "above all three: uptrend intact"
-        if len(above) == 3
-        else "below all three: downtrend"
-        if len(below) == 3
-        else f"above SMA{above} / below SMA{below}: mixed trend"
-    )
+    available = [n for n in (20, 50, 200) if t["above_sma"].get(n) is not None]
+    above = [n for n in available if t["above_sma"].get(n)]
+    below = [n for n in available if t["above_sma"].get(n) is False]
+    # Trend judged on available SMAs only; green requires above every
+    # available SMA (including SMA200 when it exists).
+    if available and len(above) == len(available):
+        trend = f"above all available SMAs {available}: uptrend intact"
+        sma_style = GREEN
+    elif available and len(below) == len(available):
+        trend = f"below all available SMAs {available}: downtrend"
+        sma_style = RED
+    else:
+        trend = f"above SMA{above} / below SMA{below}: mixed trend"
+        sma_style = WHITE
     line(
         "SMA 20/50/200",
         sma_vals,
-        _style_for(len(above) >= 2),
+        sma_style,
         f"price {trend}; the trend filter for every trade idea",
     )
 
@@ -705,9 +1081,9 @@ def technicals_text(t: dict) -> Text:
         state = "SMA50 above SMA200" if t["sma50_above_200"] else "SMA50 below SMA200"
         cross = t.get("cross")
         if cross:
+            ago = "today" if cross["sessions_ago"] == 0 else f"{cross['sessions_ago']} sessions ago"
             why = (
-                f"{cross['type']} cross {cross['sessions_ago']} sessions ago "
-                f"({cross['date']}): the long-trend regime just flipped"
+                f"{cross['type']} cross {ago} ({cross['date']}): the long-trend regime just flipped"
             )
         else:
             why = "no cross in the last 20 sessions: the long-trend regime is settled"
@@ -742,11 +1118,12 @@ def technicals_text(t: dict) -> Text:
         )
     if t.get("macd_weekly") is not None:
         m, s, h = t["macd_weekly"]
+        partial = " (in-progress week excluded)" if t.get("macd_weekly_partial_excluded") else ""
         line(
             "MACD weekly",
             f"{m:+.2f} / sig {s:+.2f} (hist {h:+.2f})",
             _style_for(h > 0),
-            "weekly trend check: daily signals only count if weekly agrees",
+            f"weekly trend check, completed weeks only{partial}; daily signals only count if weekly agrees",
         )
 
     if t.get("bollinger_pct_b") is not None:
@@ -779,18 +1156,26 @@ def technicals_text(t: dict) -> Text:
 
     if t.get("dist_52w_high_pct") is not None:
         d = t["dist_52w_high_pct"]
+        bars = t.get("high52_bars", 252)
+        label = "52w high" if bars >= 252 else f"{bars}-bar high"
         line(
-            "52w high",
+            label,
             f"{d:+.1f}% vs {t['high52']:,.2f}",
             _style_for(d > -10),
-            "drawdown from the high: how much has already been given back",
+            "drawdown from the intraday high (green within 10%): how much has been given back",
         )
     r1, r3 = t.get("ret_1m_pct"), t.get("ret_3m_pct")
     if r1 is not None or r3 is not None:
+        r1_s = f"{r1:+.1f}%" if r1 is not None else "n/a"
+        r3_s = f"{r3:+.1f}%" if r3 is not None else "n/a"
+        avail = [r for r in (r1, r3) if r is not None]
+        ret_style = (
+            GREEN if all(r > 0 for r in avail) else RED if all(r < 0 for r in avail) else WHITE
+        )
         line(
             "1M / 3M return",
-            f"{r1:+.1f}% / {r3:+.1f}%" if r1 is not None and r3 is not None else "n/a",
-            _style_for((r1 or 0) > 0 and (r3 or 0) > 0),
+            f"{r1_s} / {r3_s}",
+            ret_style,
             "short-term momentum: is the tape actually turning, or just bouncing",
         )
     if t.get("rel_volume") is not None:
@@ -819,9 +1204,8 @@ def technicals_text(t: dict) -> Text:
 
 
 def _mpl_style():
-    import matplotlib
-
-    matplotlib.use("Agg")
+    """pyplot with the Bloomberg palette. Backend (Agg) is selected at
+    module top, before any pyplot import."""
     import matplotlib.pyplot as plt
 
     plt.rcParams.update(
@@ -841,6 +1225,7 @@ def _mpl_style():
     return plt
 
 
+@_render_locked
 def render_gp_chart(ticker: str, df: pd.DataFrame, out_path: Path) -> Path:
     """Candlestick chart: last 60 sessions, green/red candles with wicks,
     volume bars, SMA20/50/200 overlays, grid, dark background."""
@@ -874,7 +1259,13 @@ def render_gp_chart(ticker: str, df: pd.DataFrame, out_path: Path) -> Path:
     ax.plot(x, sma20.values, color=YELLOW, linewidth=1, label="SMA20")
     ax.plot(x, sma50.values, color=BLUE, linewidth=1, label="SMA50")
     ax.plot(x, sma200.values, color=ORANGE, linewidth=1, label="SMA200")
-    ax.set_title(f"{ticker}  --  daily candles, last {len(d)} sessions", color=YELLOW, loc="left")
+    src = df.attrs.get("source", "yfinance")
+    ax.set_title(
+        f"{ticker}  --  daily candles {d.index[0].date()} to {d.index[-1].date()} "
+        f"({len(d)} sessions) [{src}]",
+        color=YELLOW,
+        loc="left",
+    )
     ax.grid(True)
     ax.legend(loc="upper left", facecolor="black", edgecolor=GRAY, labelcolor=WHITE)
     ax.set_xticks([])
@@ -923,6 +1314,7 @@ def _gf_series(fin: pd.DataFrame | None, rows: dict[str, str]) -> pd.DataFrame:
     return out
 
 
+@_render_locked
 def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, list[str]]:
     """Fundamentals graph (Bloomberg GF): quarterly revenue + net income
     bars, EPS line, net margin line; annual if quarterly is unavailable.
@@ -941,7 +1333,7 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
         },
     )
     # yfinance uses "Operating Revenue" for some tickers (e.g. NVDA).
-    if q.empty or "revenue" not in q.columns:
+    if q.empty or "revenue" not in q.columns or "net_income" not in q.columns:
         q = _gf_series(
             fin_data.get("quarterly_income"),
             {
@@ -964,7 +1356,7 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
                 "operating_income": "Operating Income",
             },
         )
-        if q.empty or "revenue" not in q.columns:
+        if q.empty or "revenue" not in q.columns or "net_income" not in q.columns:
             q = _gf_series(
                 fin_data.get("income"),
                 {
@@ -976,8 +1368,8 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
                 },
             )
         period_label = "annual"
-    if q.empty or "revenue" not in q.columns:
-        raise ValueError("no revenue series returned by yfinance")
+    if q.empty or "revenue" not in q.columns or "net_income" not in q.columns:
+        raise ValueError("no revenue + net income series returned by yfinance")
 
     q = q.tail(12)
     q["net_margin"] = q["net_income"] / q["revenue"] * 100
@@ -999,7 +1391,8 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
         label="Net income ($B)",
     )
     ax.set_title(
-        f"{ticker} GF  --  fundamentals, {period_label} (last {len(q)} periods)",
+        f"{ticker} GF  --  fundamentals, {period_label} {q.index[0].date()} to "
+        f"{q.index[-1].date()} [{fin_data.get('source', 'yfinance')}]",
         color=YELLOW,
         loc="left",
     )
@@ -1036,17 +1429,24 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
     last = q.iloc[-1]
     prev = q.iloc[-2] if len(q) > 1 else None
 
-    def yoy(cur, old):
-        return f"{(cur / old - 1) * 100:+.1f}%" if old and pd.notna(old) and old != 0 else "n/a"
+    def pop_change(cur, old):
+        # Period-over-period change vs the previous period (not YoY).
+        if old is None or pd.isna(old) or pd.isna(cur) or old <= 0:
+            return "n/a"
+        return f"{(cur / old - 1) * 100:+.1f}%"
 
     table = [f"GF {ticker} -- latest {period_label} period ({q.index[-1].date()})"]
     table.append(
         f"  Revenue     {last['revenue'] / 1e9:,.2f}B"
-        + (f"  (prev {yoy(last['revenue'], prev['revenue'])})" if prev is not None else "")
+        + (f"  (prev {pop_change(last['revenue'], prev['revenue'])})" if prev is not None else "")
     )
     table.append(
         f"  Net income  {last['net_income'] / 1e9:,.2f}B"
-        + (f"  (prev {yoy(last['net_income'], prev['net_income'])})" if prev is not None else "")
+        + (
+            f"  (prev {pop_change(last['net_income'], prev['net_income'])})"
+            if prev is not None
+            else ""
+        )
     )
     table.append(f"  Net margin  {last['net_margin']:.1f}%")
     if "gross_margin" in q.columns and pd.notna(last["gross_margin"]):
@@ -1054,7 +1454,7 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
     if "eps" in q.columns and pd.notna(last["eps"]):
         table.append(
             f"  Diluted EPS {last['eps']:.2f}"
-            + (f"  (prev {yoy(last['eps'], prev['eps'])})" if prev is not None else "")
+            + (f"  (prev {pop_change(last['eps'], prev['eps'])})" if prev is not None else "")
         )
     return out_path, table
 
@@ -1080,21 +1480,48 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
 KPI_CACHE_DIR = Path(__file__).resolve().parent / "kpi_cache"
 KPI_CACHE_TTL_SECONDS = 24 * 3600
 
-_XBRL_CTX_RE = re.compile(r'<xbrli:context id="([^"]+)">(.*?)</xbrli:context>', re.S)
+# Inline-XBRL regexes tolerate single-quoted attributes and any
+# attribute order. Member capture includes typedMember (a typed
+# dimension must not vanish and make a subtotal look consolidated).
+_XBRL_CTX_RE = re.compile(
+    r"<xbrli:context\b[^>]*\bid\s*=\s*(?:\"([^\"]+)\"|'([^']+)')[^>]*>(.*?)</xbrli:context>",
+    re.S,
+)
 _XBRL_INSTANT_RE = re.compile(r"<xbrli:instant>([^<]+)</xbrli:instant>")
 _XBRL_START_RE = re.compile(r"<xbrli:startDate>([^<]+)</xbrli:startDate>")
 _XBRL_END_RE = re.compile(r"<xbrli:endDate>([^<]+)</xbrli:endDate>")
 _XBRL_MEMBER_RE = re.compile(
-    r'<xbrldi:explicitMember dimension="([^"]+)">([^<]+)</xbrldi:explicitMember>'
+    r"<xbrldi:explicitMember\b[^>]*\bdimension\s*=\s*(?:\"([^\"]+)\"|'([^']+)')[^>]*>"
+    r"([^<]+)</xbrldi:explicitMember>"
 )
+_XBRL_TYPED_RE = re.compile(
+    r"<xbrldi:typedMember\b[^>]*\bdimension\s*=\s*(?:\"([^\"]+)\"|'([^']+)')[^>]*>"
+    r"(.*?)</xbrldi:typedMember>",
+    re.S,
+)
+_XBRL_UNIT_RE = re.compile(
+    r"<xbrli:unit\b[^>]*\bid\s*=\s*(?:\"([^\"]+)\"|'([^']+)')[^>]*>(.*?)</xbrli:unit>", re.S
+)
+_XBRL_MEASURE_RE = re.compile(r"<xbrli:measure>([^<]+)</xbrli:measure>")
 _XBRL_FACT_RE = re.compile(r"<ix:nonFraction\b([^>]*)>(.*?)</ix:nonFraction>", re.S)
-_XBRL_ATTR_RE = re.compile(r'(\w[\w:.-]*)="([^"]*)"')
+_XBRL_CONT_RE = re.compile(r"<ix:continuation\b([^>]*)>(.*?)</ix:continuation>", re.S)
+_XBRL_ATTR_RE = re.compile(r"(\w[\w:.-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+
+
+def _xbrl_attrs(text: str) -> dict:
+    return {
+        m.group(1): (m.group(2) if m.group(2) is not None else m.group(3))
+        for m in _XBRL_ATTR_RE.finditer(text)
+    }
+
 
 # Curated KPI map. Each spec is resolved against live SEC EDGAR data;
 # a spec with no data is omitted (listed under "Omitted" in the output).
 # "concepts": XBRL (taxonomy, concept) pairs, tried in order; "member":
-# substring matched against the context's segment members; "combine":
-# "sum" adds the listed concepts per period (insurance reserves).
+# exact segment member name (or "members": list of exact alternatives,
+# for issuers that renamed a member) matched against the context's
+# segment members -- never a substring; "combine": "sum" adds the
+# listed concepts per period (insurance reserves).
 # "mda": Uber MD&A table metric. "companyfacts": company facts API.
 KPI_MAP = {
     "UBER": [
@@ -1207,32 +1634,41 @@ KPI_MAP = {
             "source": "SEC EDGAR XBRL (10-K/10-Q)",
         },
     ],
+    # NVDA changed its revenue-by-market-platform presentation in
+    # FY27 Q1 (period ended 2026-04-26), recasting comparatives:
+    # Data Center (Hyperscale + AI Clouds, Industrial, & Enterprise)
+    # and Edge Computing replaced Gaming / Professional
+    # Visualization / Automotive / OEM, whose members no longer
+    # appear in current filings (verified live Dec 11, 2026 against
+    # the 10-Q for the quarter ended 2026-10-25). The old specs
+    # therefore froze at FY26 Q4; these are the exact current
+    # ProductOrServiceAxis member names.
     "NVDA": [
         {
             "label": "Data Center revenue",
             "concepts": [("us-gaap", "Revenues")],
-            "member": "DataCenterMember",
+            "members": ["DataCenterMember"],
             "fmt": "money",
             "source": "SEC EDGAR XBRL (10-K/10-Q)",
         },
         {
-            "label": "Gaming revenue",
+            "label": "Data Center: Hyperscale revenue",
             "concepts": [("us-gaap", "Revenues")],
-            "member": "GamingMember",
+            "members": ["HyperscaleMember"],
             "fmt": "money",
             "source": "SEC EDGAR XBRL (10-K/10-Q)",
         },
         {
-            "label": "Professional Visualization revenue",
+            "label": "Data Center: AI Clouds, Industrial & Enterprise revenue",
             "concepts": [("us-gaap", "Revenues")],
-            "member": "ProfessionalVisualizationMember",
+            "members": ["AICloudsIndustrialEnterpriseMember"],
             "fmt": "money",
             "source": "SEC EDGAR XBRL (10-K/10-Q)",
         },
         {
-            "label": "Automotive revenue",
+            "label": "Edge Computing revenue",
             "concepts": [("us-gaap", "Revenues")],
-            "member": "AutomotiveMember",
+            "members": ["EdgeComputingMember"],
             "fmt": "money",
             "source": "SEC EDGAR XBRL (10-K/10-Q)",
         },
@@ -1301,35 +1737,78 @@ KPI_MAP = {
 }
 
 
+KPI_MAP["GOOGL"] = KPI_MAP["GOOG"]  # same issuer, other share class
+
+
 def _xbrl_parse_contexts(html: str) -> dict:
-    """id -> {'end': date, 'start': date|None, 'members': frozenset}."""
+    """id -> {'end': date, 'start': date|None, 'members': frozenset of
+    (dimension, member)}. Invalid dates skip the context (counted by
+    omission) instead of raising out of the parser."""
     out = {}
     for m in _XBRL_CTX_RE.finditer(html):
-        cid, body = m.group(1), m.group(2)
-        end = None
-        start = None
-        mi = _XBRL_INSTANT_RE.search(body)
-        if mi:
-            end = _dt.date.fromisoformat(mi.group(1).strip()[:10])
-        else:
-            ms, me = _XBRL_START_RE.search(body), _XBRL_END_RE.search(body)
-            if me:
-                end = _dt.date.fromisoformat(me.group(1).strip()[:10])
-            if ms:
-                start = _dt.date.fromisoformat(ms.group(1).strip()[:10])
+        cid = m.group(1) or m.group(2)
+        body = m.group(3)
+        try:
+            end = start = None
+            mi = _XBRL_INSTANT_RE.search(body)
+            if mi:
+                end = _dt.date.fromisoformat(mi.group(1).strip()[:10])
+            else:
+                ms, me = _XBRL_START_RE.search(body), _XBRL_END_RE.search(body)
+                if me:
+                    end = _dt.date.fromisoformat(me.group(1).strip()[:10])
+                if ms:
+                    start = _dt.date.fromisoformat(ms.group(1).strip()[:10])
+        except ValueError:
+            continue
         if end is None:
             continue
-        members = frozenset((d, v) for d, v in _XBRL_MEMBER_RE.findall(body))
-        out[cid] = {"end": end, "start": start, "members": members}
+        members = {(d or d2, v.strip()) for d, d2, v in _XBRL_MEMBER_RE.findall(body)}
+        for d, d2, inner in _XBRL_TYPED_RE.findall(body):
+            typed_val = re.sub(r"<[^>]+>", "", inner).strip()
+            members.add((d or d2, f"typed:{typed_val}"))
+        out[cid] = {"end": end, "start": start, "members": frozenset(members)}
     return out
 
 
+def _xbrl_parse_units(html: str) -> dict:
+    """unit id -> normalized measure ('USD', 'shares', 'pure',
+    'USD/shares', ...). Divide units join numerator/denominator."""
+    out = {}
+    for m in _XBRL_UNIT_RE.finditer(html):
+        uid, body = (m.group(1) or m.group(2)), m.group(3)
+        measures = [x.strip().split(":")[-1] for x in _XBRL_MEASURE_RE.findall(body)]
+        if not measures:
+            continue
+        if "<xbrli:divide>" in body and len(measures) >= 2:
+            out[uid] = f"{measures[0]}/{measures[1]}"
+        else:
+            out[uid] = measures[0]
+    return out
+
+
+# ixt transform formats this parser understands. Anything else (e.g.
+# num-words) is rejected rather than misread.
+_XBRL_OK_FORMATS = {
+    "ixt:num-dot-decimal",
+    "ixt:num-comma-decimal",
+    "ixt:num-dot-decimal-apostrophe",
+    "ixt:zerodash",
+    "ixt:num-unit-decimal",
+}
+
+
 def _xbrl_parse_value(text: str, attrs: dict):
-    t = text.strip()
-    if not t or t in ("--", "—"):
+    fmt = attrs.get("format", "")
+    if fmt and fmt not in _XBRL_OK_FORMATS:
+        return None
+    t = _html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+    if fmt == "ixt:zerodash" or t in ("-", "--", "—", "–"):
+        return 0.0  # zero-dash means reported zero
+    if not t:
         return None
     neg = attrs.get("sign") == "-"
-    t = t.replace(",", "").replace("$", "").strip()
+    t = t.replace(",", "").replace("$", "").replace("%", "").strip()
     if t.startswith("(") and t.endswith(")"):
         neg = True
         t = t[1:-1]
@@ -1337,27 +1816,45 @@ def _xbrl_parse_value(text: str, attrs: dict):
         v = float(t)
     except ValueError:
         return None
+    if not math.isfinite(v):
+        return None
     scale = attrs.get("scale")
     if scale:
         try:
             v *= 10 ** int(scale)
         except ValueError:
-            pass
+            return None
     return -v if neg else v
 
 
 def _xbrl_parse_facts(html: str, contexts: dict | None = None) -> list[dict]:
-    """ix:nonFraction facts: name, end, start, members, value, unit."""
+    """ix:nonFraction facts: name, end, start, members, value, unit
+    (unit resolved to its measure, e.g. 'USD'). Continuations
+    (continuedAt / ix:continuation) are joined; nested markup inside
+    a fact is stripped."""
     if contexts is None:
         contexts = _xbrl_parse_contexts(html)
+    units = _xbrl_parse_units(html)
+    continuations = {}
+    for m in _XBRL_CONT_RE.finditer(html):
+        attrs = _xbrl_attrs(m.group(1))
+        if attrs.get("id"):
+            continuations[attrs["id"]] = (m.group(2), attrs.get("continuedAt"))
     out = []
     for m in _XBRL_FACT_RE.finditer(html):
-        attrs = dict(_XBRL_ATTR_RE.findall(m.group(1)))
+        attrs = _xbrl_attrs(m.group(1))
         name = attrs.get("name")
         ctx = contexts.get(attrs.get("contextRef", ""))
         if not name or ctx is None:
             continue
-        val = _xbrl_parse_value(m.group(2), attrs)
+        text = m.group(2)
+        seen_cont = set()
+        cont_id = attrs.get("continuedAt")
+        while cont_id and cont_id in continuations and cont_id not in seen_cont:
+            seen_cont.add(cont_id)
+            chunk, cont_id = continuations[cont_id]
+            text += chunk
+        val = _xbrl_parse_value(text, attrs)
         if val is None:
             continue
         out.append(
@@ -1367,22 +1864,24 @@ def _xbrl_parse_facts(html: str, contexts: dict | None = None) -> list[dict]:
                 "start": ctx["start"],
                 "members": ctx["members"],
                 "value": val,
-                "unit": attrs.get("unitRef", ""),
+                "unit": units.get(attrs.get("unitRef", ""), ""),
             }
         )
     return out
 
 
 def _dur_class(start, end) -> str:
-    """'instant' | 'qtr' | 'ytd9' | 'annual' | 'other' for a context period."""
+    """'instant' | 'qtr' | 'ytd9' | 'annual' | 'other'. Shared by KPI
+    and FC. Quarter is 80-100 days so 14-week quarters in 53-week
+    years (~97d) classify as quarters."""
     if start is None:
         return "instant"
     days = (end - start).days
-    if 80 <= days <= 95:
+    if 80 <= days <= 100:
         return "qtr"
-    if 260 <= days <= 285:
+    if 255 <= days <= 295:
         return "ytd9"
-    if 350 <= days <= 370:
+    if 350 <= days <= 380:
         return "annual"
     return "other"
 
@@ -1391,108 +1890,170 @@ def _merge_filing_points(
     store: dict,
     facts: list[dict],
     concepts: list[str],
-    member: str | None,
+    member: str | list[str] | tuple[str, ...] | None,
     combine: str | None = None,
+    expected_unit: str = "USD",
 ):
-    """Fold one filing's facts into store: (end, dur_class) -> value.
-    Filings are processed newest-first and never overwrite a key, so the
-    newest filing wins (restatements). Within a filing, the fact with the
-    fewest context members wins (the most aggregate figure, e.g. total
-    segment revenue rather than its advertising sub-split)."""
+    """Fold one filing's facts into store: (start, end, dur_class) ->
+    value. Filings are processed newest-first and never overwrite a
+    key, so the newest filing (amendments included) wins.
+
+    Guards: unit must equal expected_unit; an aggregate spec (member
+    None) accepts only dimension-free facts; a member spec accepts
+    only facts whose single dimension member matches exactly
+    ('YouTube' or 'YouTubeMember', never a substring sub-split).
+    `member` may be a list of exact alternatives (a renamed member);
+    each alternative still matches exactly, with the same optional
+    'Member' suffix rule. Conflicting values for the same key within
+    one filing omit the key instead of first-in-document winning."""
+    if member is None:
+        member_names: set[str] | None = None
+    else:
+        names = [member] if isinstance(member, str) else list(member)
+        member_names = {n for name in names for n in (name, f"{name}Member")}
     per_concept = []
     for concept in concepts:
         pts: dict = {}
+        conflicts: set = set()
         for f in facts:
             if f["name"] != concept:
                 continue
-            if member is not None and not any(member in m for _, m in f["members"]):
+            if expected_unit and f.get("unit") != expected_unit:
                 continue
+            if member_names is None:
+                if f["members"]:
+                    continue
+            else:
+                if len(f["members"]) != 1:
+                    continue
+                ((_dim, mem),) = tuple(f["members"])
+                if mem.split(":")[-1] not in member_names:
+                    continue
             dc = _dur_class(f["start"], f["end"])
             if dc == "other":
                 continue
-            key = (f["end"], dc)
-            cur = pts.get(key)
-            if cur is None or len(f["members"]) < cur[0]:
-                pts[key] = (len(f["members"]), f["value"])
+            key = (f["start"], f["end"], dc)
+            if key in pts and pts[key] != f["value"]:
+                conflicts.add(key)
+            else:
+                pts[key] = f["value"]
+        for key in conflicts:
+            pts.pop(key, None)
         per_concept.append(pts)
     if combine == "sum" and len(per_concept) > 1:
         keys = set(per_concept[0])
         for pts in per_concept[1:]:
             keys &= set(pts)
         for key in keys:
-            store.setdefault(key, sum(pts[key][1] for pts in per_concept))
+            store.setdefault(key, sum(pts[key] for pts in per_concept))
         return
     for pts in per_concept:
-        for key, (_, v) in pts.items():
+        for key, v in pts.items():
             store.setdefault(key, v)
 
 
 def _assemble_series(points_by_key: dict):
-    """points_by_key: (end, dur_class) -> value.
-    Returns (period_label, [(end, value), ...]) or None.
-    Quarterly preferred (Q4 derived as FY minus 9M where both exist);
-    annual when quarterly is too thin."""
-    instant = sorted((e, v) for (e, dc), v in points_by_key.items() if dc == "instant")
+    """points_by_key: (start, end, dur_class) -> value.
+    Returns (period_label, [(end, value), ...], derived_ends) or None.
+    Quarterly preferred; Q4 derived as FY minus 9M only when both
+    share the fiscal-year start, and sign-flip Q4s (profitable year,
+    loss Q4) are accepted and reported in derived_ends. Annual when
+    quarterly is too thin."""
+    instant = sorted((e, v) for (_st, e, dc), v in points_by_key.items() if dc == "instant")
     if len(instant) >= 4:
         pts = instant[-12:]
-        gaps = [(pts[i + 1][0] - pts[i][0]).days for i in range(len(pts) - 1)]
-        gaps.sort()
+        gaps = sorted((pts[i + 1][0] - pts[i][0]).days for i in range(len(pts) - 1))
         label = "quarterly" if gaps and gaps[len(gaps) // 2] <= 120 else "annual"
-        return label, pts
-    qtr = {e: v for (e, dc), v in points_by_key.items() if dc == "qtr"}
-    ytd9 = {e: v for (e, dc), v in points_by_key.items() if dc == "ytd9"}
-    annual = {e: v for (e, dc), v in points_by_key.items() if dc == "annual"}
+        return label, pts, set()
+
+    def by_end(dc_want):
+        out, ambiguous = {}, set()
+        for (st, e, dc), v in points_by_key.items():
+            if dc != dc_want:
+                continue
+            if e in out and out[e] != (st, v):
+                ambiguous.add(e)
+            else:
+                out[e] = (st, v)
+        for e in ambiguous:
+            out.pop(e, None)
+        return out
+
+    qtr = {e: v for e, (_st, v) in by_end("qtr").items()}
+    ytd9 = by_end("ytd9")
+    annual = by_end("annual")
     derived = dict(qtr)
-    for a_end, a_val in annual.items():
-        for y_end, y_val in ytd9.items():
-            gap = (a_end - y_end).days
-            if 60 <= gap <= 110:
-                q4 = a_val - y_val
-                # Accept the derived Q4 when it has the same sign as the
-                # annual value (a loss series derives a negative Q4).
-                if q4 != 0 and (q4 > 0) == (a_val > 0):
-                    derived.setdefault(a_end, q4)
+    derived_ends: set = set()
+    for a_end, (a_start, a_val) in annual.items():
+        if a_end in derived:
+            continue
+        for y_end, (y_start, y_val) in ytd9.items():
+            if y_start != a_start:
+                continue  # 9M must share the fiscal-year start
+            if 60 <= (a_end - y_end).days <= 110:
+                derived[a_end] = a_val - y_val
+                derived_ends.add(a_end)
                 break
     pts = sorted(derived.items())
     if len(pts) >= 6:
-        return "quarterly", pts[-12:]
+        return "quarterly", pts[-12:], derived_ends
     if len(annual) >= 3:
-        return "annual", sorted(annual.items())[-8:]
+        return "annual", sorted((e, v) for e, (_st, v) in annual.items())[-8:], set()
     if len(pts) >= 2:
-        return "quarterly", pts[-12:]
+        return "quarterly", pts[-12:], derived_ends
     return None
 
 
-def _fetch_companyfacts_series(ticker: str, taxonomy: str, concept: str, unit: str = "USD") -> list:
-    """Series from data.sec.gov company facts API. [(end, value)] sorted
-    by end, deduped by end keeping the latest filed value. Standard
-    taxonomy only — no extension concepts, no segment dimensions."""
+def _fetch_companyfacts_series(ticker: str, taxonomy: str, concept: str, unit: str = "USD"):
+    """Series from data.sec.gov company facts API. Returns
+    (period_label, [(end, value)]). Deduped by (start, end) keeping
+    the latest filed value; equal-filed conflicts are omitted. The
+    label comes from actual period durations/spacing, never assumed
+    quarterly. Standard taxonomy only."""
     cik = _ticker_to_cik(ticker)
     if not cik:
-        return []
-    req = urllib.request.Request(
-        f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", headers=EDGAR_HEADERS
-    )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.load(r)
+        return "quarterly", []
+    data = _sec_fetch_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", timeout=30)
     entry = data.get("facts", {}).get(taxonomy, {}).get(concept)
     if not entry:
-        return []
+        return "quarterly", []
     best: dict = {}
+    conflicts: set = set()
     for v in entry.get("units", {}).get(unit, []):
         try:
             end = _dt.date.fromisoformat(str(v.get("end"))[:10])
+            start = _dt.date.fromisoformat(str(v["start"])[:10]) if v.get("start") else None
             val = float(v["val"])
         except Exception:
             continue
+        if not math.isfinite(val):
+            continue
+        dc = _dur_class(start, end)
+        if dc == "other":
+            continue
+        key = (start, end)
         filed = str(v.get("filed", ""))
-        cur = best.get(end)
-        if cur is None or filed >= cur[0]:
-            best[end] = (filed, val)
-    return sorted((e, val) for e, (_, val) in best.items())
+        cur = best.get(key)
+        if cur is None or filed > cur[0]:
+            best[key] = (filed, val, dc)
+            conflicts.discard(key)
+        elif filed == cur[0] and val != cur[1]:
+            conflicts.add(key)
+    for key in conflicts:
+        best.pop(key, None)
+    # Prefer one period class: instant, then quarterly, then annual.
+    for want in ("instant", "qtr", "annual"):
+        pts = sorted((e, val) for (_st, e), (_f, val, dc) in best.items() if dc == want)
+        if len(pts) >= 3:
+            if want == "annual":
+                return "annual", pts[-8:]
+            if want == "qtr":
+                return "quarterly", pts[-12:]
+            gaps = sorted((pts[i + 1][0] - pts[i][0]).days for i in range(len(pts) - 1))
+            label = "quarterly" if gaps and gaps[len(gaps) // 2] <= 120 else "annual"
+            return label, pts[-12:]
+    return "quarterly", []
 
-
-# --- Uber MD&A tables (Gross Bookings / Trips / MAPC are not XBRL-tagged) ---
 
 _MDA_Q_END = {"march": (3, 31), "june": (6, 30), "september": (9, 30), "december": (12, 31)}
 _MDA_QTR_END = {3: (3, 31), 6: (6, 30), 9: (9, 30), 12: (12, 31)}
@@ -1505,6 +2066,59 @@ def _table_cells(html_table: str) -> list[str]:
         t = re.sub(r"\s+", " ", t).strip()
         out.append(t)
     return out
+
+
+def _table_rows(html_table: str, expand_colspan: bool = True) -> list[list[str]]:
+    """Structural rows: list of cell lists. With expand_colspan,
+    colspan is expanded with empty cells so column positions line
+    up across rows. Without it, cells stay in document order --
+    which is what Uber's MD&A tables need: a value sits in the
+    last cell of its spanned column group (label colspan=3, then
+    '$' colspan=3, then the number), so expanded positions are
+    ragged across rows and cannot be column-matched."""
+    rows = []
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html_table, re.S | re.I):
+        cells = []
+        for m in re.finditer(r"<t[dh]([^>]*)>(.*?)</t[dh]>", tr, re.S | re.I):
+            attrs, inner = m.group(1), m.group(2)
+            t = _html.unescape(re.sub(r"<[^>]+>", "", inner))
+            t = t.replace("\xa0", " ")
+            t = re.sub(r"\s+", " ", t).strip()
+            cells.append(t)
+            if expand_colspan:
+                span = re.search(r'colspan\s*=\s*"?([0-9]+)', attrs)
+                if span:
+                    cells.extend([""] * max(0, int(span.group(1)) - 1))
+        if cells:
+            rows.append(cells)
+    return rows
+
+
+def _mda_unit_scale(html: str, table_start: int, table_html: str):
+    """Verify the table's stated unit. Returns the multiplier, or
+    None when no unit is stated in/near the table (reject, never
+    assume millions).
+
+    Search order: inside the table first (Uber puts '(In millions,
+    except percentages...)' in the header row, past the first rows
+    of markup), then the text between the previous table's end and
+    this table (the section heading / caption), taking the mention
+    nearest the table. A unit stated for some earlier table is
+    never borrowed across a </table> boundary."""
+    scales = {"thousands": 1e3, "millions": 1e6, "billions": 1e9}
+    m = re.search(r"\(in (millions|thousands|billions)\b", table_html, re.I)
+    if m:
+        return scales[m.group(1).lower()]
+    before = html[max(0, table_start - 20000) : table_start]
+    boundary = before.lower().rfind("</table>")
+    if boundary >= 0:
+        before = before[boundary:]
+    mentions = list(re.finditer(r"\(in (millions|thousands|billions)\b", before, re.I))
+    if not mentions:
+        mentions = list(re.finditer(r"\bin (millions|thousands|billions)\b", before, re.I))
+    if not mentions:
+        return None
+    return scales[mentions[-1].group(1).lower()]
 
 
 def _mda_num(tok: str):
@@ -1526,137 +2140,188 @@ def _mda_label(cell: str) -> str:
     return t
 
 
+def _mda_row_numbers(row: list[str]) -> list[float]:
+    """Numeric cells after the label cell, in document order.
+    '$', '%', and empty spacer cells are skipped, so a ragged
+    colspan row like ['Gross Bookings (2)', '$', '49,740', '$',
+    '59,819', '20', '%', ...] yields [49740, 59819, 20, ...]:
+    prior period, current period, % change."""
+    return [v for v in (_mda_num(c) for c in row[1:]) if v is not None]
+
+
+def _mda_period_pair(row: list[str]):
+    """(prior, current) values from a two-period MD&A row, or None.
+
+    The third numeric, when present, is the row's stated % change;
+    it must agree with the computed change (within rounding to a
+    whole percent) or the row is rejected -- that cross-check is
+    what stops a column-shifted parse from assigning the % change
+    or a neighbouring column to a period."""
+    nums = _mda_row_numbers(row)
+    if len(nums) < 2:
+        return None
+    prior, current = nums[0], nums[1]
+    if prior <= 0 or current <= 0:
+        return None
+    if len(nums) >= 3:
+        stated_pct = nums[2]
+        computed_pct = (current / prior - 1) * 100
+        if abs(computed_pct - stated_pct) > 1.5:
+            return None
+    return prior, current
+
+
 def _parse_uber_mda(html: str) -> dict:
-    """Uber MD&A key-metrics tables. Returns {'gross_bookings': {end: val},
-    'trips': {...}, 'mapc': {...}, 'annual_trips': {year: val}} with values
-    in actual units (tables are in millions). 10-Q tables give MAPC/Trips/
-    Gross Bookings for the quarter + the prior-year quarter; the 10-K
-    quarterly segment table gives Gross Bookings as Mobility + Delivery +
-    Freight per quarter; the 10-K annual highlights table gives annual
-    Trips (used to derive Q4 Trips: annual minus Q1-Q3). Annual MAPC is
-    NOT used: MAPC is a monthly average, not additive, so its Q4s stay
-    gaps rather than guessed values."""
+    """Uber MD&A key-metrics tables, parsed structurally by row.
+    Returns {'gross_bookings': {end: val}, 'trips': {...}, 'mapc':
+    {...}, 'annual_trips': {year: val}} in actual units.
+
+    A table is used only when its stated unit ('in millions' etc.)
+    is found in the table or in the caption text before it, its
+    header years/quarters parse, and each data row's values pass
+    the % -change cross-check in _mda_period_pair; anything else is
+    rejected rather than column-shifted into a wrong year or
+    scale. Rows are read without colspan expansion: Uber's value
+    cells sit at the end of spanned column groups, so expanded
+    row widths are ragged (header 16 cells, MAPC row 9) and width
+    matching rejects every row -- the Dec 11, 2026 pilot failure.
+    Annual MAPC is not used (monthly average, not additive), so
+    MAPC Q4s stay gaps."""
     out = {"gross_bookings": {}, "trips": {}, "mapc": {}, "annual_trips": {}}
     labels = {
         "monthly active platform consumers": "mapc",
         "trips": "trips",
         "gross bookings": "gross_bookings",
     }
-    tables = re.findall(r"<table.*?</table>", html, re.S | re.I)
-    for tb in tables:
-        cells = _table_cells(tb)
-        if not cells:
+    for tm in re.finditer(r"<table.*?</table>", html, re.S | re.I):
+        tb = tm.group(0)
+        rows = _table_rows(tb, expand_colspan=False)
+        if not rows:
             continue
-        joined = " ".join(cells)
-        # --- 10-K annual highlights table ("Year Ended December 31") ---
+        joined = " ".join(c for row in rows for c in row)
+        scale = _mda_unit_scale(html, tm.start(), tb)
+        if scale is None:
+            continue
+
+        def header_years(row):
+            return [int(c) for c in row if re.fullmatch(r"20\d\d", c)]
+
+        # --- 10-K annual highlights ("Year Ended December 31") ---
         if (
             "Year Ended December 31" in joined
             and "Monthly Active Platform Consumers" in joined
-            and "Trips" in joined
             and "Three Months Ended" not in joined
         ):
-            years = []
-            for c in cells:
-                ym = re.fullmatch(r"(20\d\d)", c)
-                if ym:
-                    years.append(int(ym.group(1)))
-            if len(years) >= 2:
-                for i, c in enumerate(cells):
-                    if _mda_label(c).startswith("trips"):
-                        vals = []
-                        j = i + 1
-                        while j < len(cells) and len(vals) < 2:
-                            v = _mda_num(cells[j])
-                            if v is not None:
-                                vals.append(v)
-                            j += 1
-                        if len(vals) == 2:
-                            for yr, v in zip(years[:2], vals):
-                                out["annual_trips"].setdefault(yr, v * 1e6)
-                        break
+            hdr = next((r for r in rows if len(header_years(r)) >= 2), None)
+            if hdr is None:
+                continue
+            years = header_years(hdr)[:2]
+            if years[0] == years[1]:
+                continue
+            for row in rows:
+                if row and _mda_label(row[0]).startswith("trips"):
+                    pair = _mda_period_pair(row)
+                    if pair is not None:
+                        for yr, v in zip(years, pair):
+                            out["annual_trips"].setdefault(yr, v * scale)
+                    break
             continue
-        # --- 10-Q key metrics table ---
+        # --- 10-Q key metrics ("Three Months Ended <Month>") ---
         if "Monthly Active Platform Consumers" in joined and "Trips" in joined:
             hdr_idx = next(
-                (i for i, c in enumerate(cells) if c.startswith("Three Months Ended")), None
+                (
+                    i
+                    for i, r in enumerate(rows)
+                    if any(c.startswith("Three Months Ended") for c in r)
+                ),
+                None,
             )
             if hdr_idx is None:
                 continue
-            m = re.search(r"Three Months Ended\s+([A-Za-z]+)", cells[hdr_idx])
+            hdr_text = " ".join(rows[hdr_idx])
+            m = re.search(r"Three Months Ended\s+([A-Za-z]+)", hdr_text)
             month = m.group(1).lower() if m else None
             if month not in _MDA_Q_END:
                 continue
+            # Years may sit in the header row or the row under it.
             years = []
-            for c in cells[hdr_idx + 1 : hdr_idx + 4]:
-                ym = re.fullmatch(r"(20\d\d)", c)
-                if ym:
-                    years.append(int(ym.group(1)))
-            if len(years) < 2:
+            for r in rows[hdr_idx : hdr_idx + 3]:
+                ys = header_years(r)
+                if len(ys) >= 2:
+                    years = ys[:2]
+                    break
+            if len(years) < 2 or years[0] == years[1]:
                 continue
             mm, dd = _MDA_Q_END[month]
             ends = [_dt.date(years[0], mm, dd), _dt.date(years[1], mm, dd)]
-            i = hdr_idx
-            while i < len(cells):
-                lab = _mda_label(cells[i])
+            for row in rows[hdr_idx + 1 :]:
+                if not row:
+                    continue
+                lab = _mda_label(row[0])
                 if lab.startswith("nine months ended"):
                     break
                 key = next((k for p, k in labels.items() if lab.startswith(p)), None)
-                if key is not None:
-                    vals = []
-                    j = i + 1
-                    while j < len(cells) and len(vals) < 2:
-                        v = _mda_num(cells[j])
-                        if v is not None:
-                            vals.append(v)
-                        j += 1
-                    if len(vals) == 2:
-                        for end, v in zip(ends, vals):
-                            out[key].setdefault(end, v * 1e6)
-                    i = j
-                else:
-                    i += 1
+                if key is None:
+                    continue
+                pair = _mda_period_pair(row)
+                if pair is not None:
+                    for end, v in zip(ends, pair):
+                        out[key].setdefault(end, v * scale)
             continue
-        # --- 10-K quarterly segment table: Gross Bookings = Mobility + Delivery + Freight ---
-        qlabels = [c for c in cells if re.fullmatch(r"Q[1-4] \d{4}", c)]
-        if len(qlabels) >= 4 and "Mobility" in cells:
+        # --- 10-K quarterly segment table: GB = Mobility+Delivery+Freight ---
+        hdr = next(
+            (r for r in rows if sum(1 for c in r if re.fullmatch(r"Q[1-4] \d{4}", c)) >= 4),
+            None,
+        )
+        if hdr is not None and any(r and r[0] == "Mobility" for r in rows):
+            qlabels = [c for c in hdr if re.fullmatch(r"Q[1-4] \d{4}", c)]
             ends = []
             for q in qlabels:
                 qn, yr = q.split()
                 mm, dd = _MDA_QTR_END[{1: 3, 2: 6, 3: 9, 4: 12}[int(qn[1])]]
                 ends.append(_dt.date(int(yr), mm, dd))
             seg = {}
-            for row in ("Mobility", "Delivery", "Freight"):
-                try:
-                    ri = cells.index(row)
-                except ValueError:
-                    continue
-                vals = []
-                j = ri + 1
-                while j < len(cells) and len(vals) < len(ends):
-                    v = _mda_num(cells[j])
-                    if v is not None:
-                        vals.append(v)
-                    j += 1
-                if len(vals) == len(ends):
-                    seg[row] = vals
+            for row in rows:
+                if row and row[0] in ("Mobility", "Delivery", "Freight"):
+                    nums = _mda_row_numbers(row)
+                    # Exactly one value per quarter column; an extra
+                    # numeric (e.g. a total column) rejects the row
+                    # rather than shifting quarters.
+                    if len(nums) != len(ends) or any(v <= 0 for v in nums):
+                        seg = {}
+                        break
+                    seg[row[0]] = nums
             if len(seg) == 3:
                 for k, end in enumerate(ends):
-                    total = sum(seg[r][k] for r in seg) * 1e6
+                    total = sum(seg[r][k] for r in seg) * scale
                     out["gross_bookings"].setdefault(end, total)
     return out
 
 
-def _edgar_filings(ticker: str, limit: int = 8) -> list:
-    """Newest 10-Q / 10-K / 20-F filings: (form, filing_date, accession,
-    primary_document), newest first."""
+_EDGAR_FORMS = {
+    "10-Q",
+    "10-K",
+    "20-F",
+    "40-F",
+    "6-K",
+    "10-Q/A",
+    "10-K/A",
+    "20-F/A",
+    "40-F/A",
+    "6-K/A",
+}
+
+
+def _edgar_filings(ticker: str, limit: int = 12) -> list:
+    """Newest periodic filings incl. amendments and foreign forms
+    (40-F/6-K): (form, filing_date, accession, primary_document),
+    sorted by filing date descending so amendments are processed
+    first and win over the originals they restate. Raises on fetch
+    failure; the caller marks the result partial."""
     cik = _ticker_to_cik(ticker)
     if not cik:
         return []
-    req = urllib.request.Request(
-        f"https://data.sec.gov/submissions/CIK{cik}.json", headers=EDGAR_HEADERS
-    )
-    with urllib.request.urlopen(req, timeout=20) as r:
-        data = json.load(r)
+    data = _sec_fetch_json(f"https://data.sec.gov/submissions/CIK{cik}.json", timeout=20)
     recent = data.get("filings", {}).get("recent", {})
     rows = []
     for form, fdate, acc, doc in zip(
@@ -1665,36 +2330,38 @@ def _edgar_filings(ticker: str, limit: int = 8) -> list:
         recent.get("accessionNumber", []),
         recent.get("primaryDocument", []),
     ):
-        if form in ("10-Q", "10-K", "20-F") and doc and doc.endswith(".htm"):
-            rows.append((form, fdate, acc, doc))
+        if form in _EDGAR_FORMS and doc and str(doc).endswith((".htm", ".html")):
+            try:
+                _dt.date.fromisoformat(str(fdate)[:10])
+            except ValueError:
+                continue
+            rows.append((form, str(fdate), str(acc), str(doc)))
     rows.sort(key=lambda r: r[1], reverse=True)
     return rows[:limit]
 
 
 def _fetch_filing_html(cik: str, accession: str, primary_doc: str) -> str:
-    url = (
-        f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
-        f"{accession.replace('-', '')}/{primary_doc}"
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": SEC_UA})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read().decode("utf-8", "ignore")
+    acc_q = urllib.parse.quote(accession.replace("-", ""), safe="")
+    doc_q = urllib.parse.quote(primary_doc, safe="")
+    url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_q}/{doc_q}"
+    return _sec_fetch_bytes(url, timeout=60, max_bytes=_MAX_HTML_BYTES).decode("utf-8", "ignore")
 
 
 def _kpi_yoy(pts: list, period: str):
-    """YoY % change: latest value vs the point ~12 months earlier, matched
-    by date (not by index — some series have Q4 gaps, and fiscal year
-    ends shift a day year to year). None when no such point exists."""
+    """YoY % change: latest vs the point ~12 months earlier, matched
+    by date. None when no such point exists or the base is zero or
+    negative (a loss narrowing from -4 to -2 is not '-50% YoY')."""
     if len(pts) < 2:
         return None
-    latest_end, cur = pts[-1]
+    latest_end, cur = pts[-1][0], pts[-1][1]
     target = latest_end - _dt.timedelta(days=365)
     best = None
-    for end, val in pts[:-1]:
+    for pt in pts[:-1]:
+        end, val = pt[0], pt[1]
         gap = abs((end - target).days)
         if best is None or gap < best[0]:
             best = (gap, val)
-    if best is None or best[0] > 14 or not best[1]:
+    if best is None or best[0] > 14 or best[1] is None or best[1] <= 0:
         return None
     return (cur / best[1] - 1) * 100
 
@@ -1720,10 +2387,9 @@ def _fmt_kpi_value(v: float, fmt: str) -> str:
 
 
 def _kpi_period_label(end: _dt.date, period: str) -> str:
-    if period == "annual":
-        return str(end.year)
-    q = {1: 4, 2: 4, 3: 1, 4: 1, 5: 2, 6: 2, 7: 2, 8: 3, 9: 3, 10: 4, 11: 4, 12: 4}[end.month]
-    return f"{end.year}-Q{q}"
+    """Label by actual period-end date. Calendar-quarter labels
+    misidentify fiscal quarters (NVDA/AVGO/ADBE year ends)."""
+    return end.isoformat()
 
 
 def generic_kpi_series(ticker: str) -> list[dict]:
@@ -1738,6 +2404,7 @@ def generic_kpi_series(ticker: str) -> list[dict]:
     for frame, want in ((data.get("income"), 3), (data.get("balance"), 3)):
         if frame is None or frame.empty:
             continue
+        frame = frame[~frame.index.duplicated(keep="first")]
         cols = sorted(frame.columns)[-5:]
         rows = []
         for idx in frame.index:
@@ -1745,6 +2412,7 @@ def generic_kpi_series(ticker: str) -> list[dict]:
             norm = re.sub(r"[^a-z0-9]", "", label.lower())
             if norm in seen or any(s in label.lower() for s in skip):
                 continue
+            seen.add(norm)  # dedupe while building, not after selection
             vals = pd.to_numeric(frame.loc[idx, cols], errors="coerce")
             if vals.notna().sum() < 4:
                 continue
@@ -1768,42 +2436,59 @@ def generic_kpi_series(ticker: str) -> list[dict]:
 
 def _fetch_kpi_live(ticker: str) -> dict:
     """Resolve the curated KPI map against live SEC EDGAR data.
-    Returns {'series': [...], 'omitted': [...], 'generic': bool}.
-    Series points are (ISO date string, value) pairs."""
+    Returns {'series', 'omitted', 'generic', 'partial', 'errors'}.
+    Series points are (ISO date string, value) pairs; derived Q4
+    points are listed in 'derived_points'. Any fetch/parse failure
+    sets partial=True so the result is not cached as complete."""
     specs = KPI_MAP.get(ticker, [])
     series: list[dict] = []
     omitted: list[str] = []
+    errors: list[str] = []
+    partial = False
     if specs:
         cik = _ticker_to_cik(ticker)
-        filings = _edgar_filings(ticker, limit=8) if cik else []
+        filings = []
+        if cik:
+            try:
+                filings = _edgar_filings(ticker, limit=12)
+            except Exception as e:
+                partial = True
+                errors.append(f"EDGAR filings list failed: {type(e).__name__}")
+        else:
+            partial = True
+            errors.append("CIK lookup failed")
         points_by_spec: list[dict] = [{} for _ in specs]
         mda: dict[str, dict] = {"gross_bookings": {}, "trips": {}, "mapc": {}, "annual_trips": {}}
         rev_points: dict = {}
         for _form, _fdate, acc, doc in filings:
             try:
                 html = _fetch_filing_html(cik, acc, doc)
-            except Exception:
+                contexts = _xbrl_parse_contexts(html)
+                facts = _xbrl_parse_facts(html, contexts)
+            except Exception as e:
+                partial = True
+                errors.append(f"filing {acc} skipped: {type(e).__name__}")
                 continue
-            contexts = _xbrl_parse_contexts(html)
-            facts = _xbrl_parse_facts(html, contexts)
             for i, spec in enumerate(specs):
                 if "concepts" in spec:
                     _merge_filing_points(
                         points_by_spec[i],
                         facts,
                         [f"{c[0]}:{c[1]}" for c in spec["concepts"]],
-                        spec.get("member"),
+                        spec.get("members", spec.get("member")),
                         combine=spec.get("combine"),
+                        expected_unit=spec.get("unit", "USD"),
                     )
             if ticker == "UBER":
-                for k, pts in _parse_uber_mda(html).items():
-                    for end, val in pts.items():
-                        mda[k].setdefault(end, val)
+                try:
+                    for k, pts in _parse_uber_mda(html).items():
+                        for end, val in pts.items():
+                            mda[k].setdefault(end, val)
+                except Exception as e:
+                    partial = True
+                    errors.append(f"MD&A parse skipped: {type(e).__name__}")
                 _merge_filing_points(rev_points, facts, ["us-gaap:Revenues"], None)
         if ticker == "UBER":
-            # Derive Q4 Trips from the 10-K annual totals (annual Trips is
-            # the sum of the four quarters, so Q4 = annual - Q1 - Q2 - Q3).
-            # MAPC is not additive, so its Q4s are left as gaps, not guessed.
             trips = mda["trips"]
             by_year: dict = {}
             for end, v in trips.items():
@@ -1819,16 +2504,21 @@ def _fetch_kpi_live(ticker: str) -> dict:
             if "companyfacts" in spec:
                 tax, concept = spec["companyfacts"]
                 try:
-                    pts = _fetch_companyfacts_series(ticker, tax, concept)
-                except Exception:
-                    pts = []
+                    period, pts = _fetch_companyfacts_series(
+                        ticker, tax, concept, unit=spec.get("unit", "USD")
+                    )
+                except Exception as e:
+                    period, pts = "quarterly", []
+                    partial = True
+                    errors.append(f"company facts {concept} failed: {type(e).__name__}")
                 if len(pts) >= 3:
                     series.append(
                         {
                             "label": label,
                             "fmt": spec["fmt"],
-                            "period": "quarterly",
-                            "points": [(str(e), v) for e, v in pts[-12:]],
+                            "period": period,
+                            "points": [(str(e), v) for e, v in pts],
+                            "derived_points": [],
                             "source": spec["source"],
                         }
                     )
@@ -1844,6 +2534,7 @@ def _fetch_kpi_live(ticker: str) -> dict:
                             "fmt": spec["fmt"],
                             "period": "quarterly",
                             "points": [(str(e), v) for e, v in pts[-12:]],
+                            "derived_points": [],
                             "source": spec["source"],
                         }
                     )
@@ -1852,77 +2543,114 @@ def _fetch_kpi_live(ticker: str) -> dict:
                 continue
             if "take_rate" in spec:
                 num = _assemble_series(rev_points)
-                den = sorted(mda.get(spec["take_rate"]["den_mda"], {}).items())
-                den_map = dict(den)
-                if num is not None:
-                    _label, num_pts = num
+                den_map = dict(sorted(mda.get(spec["take_rate"]["den_mda"], {}).items()))
+                ratio = []
+                if num is not None and num[0] == "quarterly":
+                    # Quarterly revenue only: an annual/instant revenue
+                    # series matched to quarterly bookings would
+                    # manufacture a ~100% 'take rate'.
+                    _label, num_pts, _derived = num
                     ratio = [
-                        (e, v / den_map[e] * 100) for e, v in num_pts if e in den_map and den_map[e]
+                        (e, v / den_map[e] * 100)
+                        for e, v in num_pts
+                        if e in den_map and den_map[e] > 0 and 0 < v / den_map[e] * 100 <= 100
                     ]
-                    if len(ratio) >= 4:
-                        series.append(
-                            {
-                                "label": label,
-                                "fmt": "pct",
-                                "period": "quarterly",
-                                "points": [(str(e), v) for e, v in ratio[-12:]],
-                                "source": spec["source"],
-                            }
-                        )
-                    else:
-                        omitted.append(f"{label} — revenue / gross bookings overlap too thin")
+                if len(ratio) >= 4:
+                    series.append(
+                        {
+                            "label": label,
+                            "fmt": "pct",
+                            "period": "quarterly",
+                            "points": [(str(e), v) for e, v in ratio[-12:]],
+                            "derived_points": [],
+                            "source": spec["source"],
+                        }
+                    )
                 else:
-                    omitted.append(f"{label} — no quarterly revenue series")
+                    omitted.append(f"{label} — no quarterly revenue / gross bookings overlap")
                 continue
             assembled = _assemble_series(points_by_spec[i])
             if assembled is not None:
-                period, pts = assembled
+                period, pts, derived_ends = assembled
                 series.append(
                     {
                         "label": label,
                         "fmt": spec["fmt"],
                         "period": period,
                         "points": [(str(e), v) for e, v in pts],
+                        "derived_points": [str(e) for e in sorted(derived_ends)],
                         "source": spec["source"],
                     }
                 )
             else:
-                omitted.append(f"{label} — no XBRL series found in 10-K/10-Q filings")
+                omitted.append(f"{label} — no XBRL series found in periodic filings")
     generic = False
     if not series:
         series = generic_kpi_series(ticker)
         generic = True
+        for entry in series:
+            entry.setdefault("derived_points", [])
         if not series:
             omitted.append("generic fallback — no yfinance financials returned")
-    return {"series": series[:6], "omitted": omitted, "generic": generic}
+            partial = True
+    return {
+        "series": series[:6],
+        "omitted": omitted,
+        "generic": generic,
+        "partial": partial,
+        "errors": errors,
+    }
+
+
+def _valid_kpi_data(data) -> bool:
+    if not isinstance(data, dict) or not isinstance(data.get("series"), list):
+        return False
+    for entry in data["series"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("points"), list):
+            return False
+        if not entry["points"]:
+            return False
+        for pt in entry["points"]:
+            if not (isinstance(pt, (list, tuple)) and len(pt) == 2):
+                return False
+            try:
+                _dt.date.fromisoformat(str(pt[0])[:10])
+            except ValueError:
+                return False
+            if _fnum(pt[1]) is None:
+                return False
+    return True
 
 
 def fetch_kpi(ticker: str) -> dict:
-    """KPI data for a ticker, disk-cached 24h in kpi_cache/<TICKER>.json."""
+    """KPI data for a ticker, disk-cached in kpi_cache/<TICKER>.json.
+    Complete successes cache 24h; partial/empty results cache only
+    for a short negative TTL and carry partial=True. Writes are
+    atomic; cache reads validate schema, ticker, timestamp, shape."""
     ticker = ticker.upper()
+    if not _valid_ticker(ticker):
+        return {
+            "series": [],
+            "omitted": [f"invalid ticker {ticker!r}"],
+            "generic": False,
+            "partial": True,
+            "errors": ["invalid ticker"],
+        }
     cache_path = KPI_CACHE_DIR / f"{ticker}.json"
-    if cache_path.exists():
-        try:
-            cached = json.loads(cache_path.read_text())
-            age = time.time() - cached.get("fetched_at", 0)
-            if age < KPI_CACHE_TTL_SECONDS and cached.get("ticker") == ticker:
-                return cached["data"]
-        except Exception:
-            pass
+    cached = _load_cache(cache_path, ticker, KPI_CACHE_TTL_SECONDS, _valid_kpi_data)
+    if cached is not None:
+        return cached
     data = _fetch_kpi_live(ticker)
-    try:
-        KPI_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps({"ticker": ticker, "fetched_at": time.time(), "data": data})
-        )
-    except Exception:
-        pass
+    complete = not data.get("partial") and bool(data.get("series"))
+    _save_cache(cache_path, ticker, data, complete, KPI_CACHE_TTL_SECONDS)
     return data
 
 
+@_render_locked
 def render_kpi_chart(ticker: str, series_list: list[dict], out_path: Path) -> Path:
-    """One PNG, one small chart per KPI (max 6), each titled with its
-    latest value + YoY change. Same dark palette as GP/GF."""
+    """One PNG, one small chart per KPI (max 6), plotted against
+    actual period-end dates with breaks where quarters are missing
+    (irregular points are never spaced equally)."""
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter
 
@@ -1931,30 +2659,36 @@ def render_kpi_chart(ticker: str, series_list: list[dict], out_path: Path) -> Pa
     cols = 2 if n > 1 else 1
     rows = (n + cols - 1) // cols
     fig, axes = plt.subplots(rows, cols, figsize=(14, 3.6 * rows + 0.8), dpi=100)
-    if n == 1:
-        axes = [axes]
-    else:
-        axes = list(axes.flat)
+    axes = [axes] if n == 1 else list(axes.flat)
     for ax, s in zip(axes, series_list):
-        pts = [(_dt.date.fromisoformat(e), v) for e, v in s["points"]]
-        xs = list(range(len(pts)))
+        pts = [(_dt.date.fromisoformat(str(e)[:10]), float(v)) for e, v in s["points"]]
+        xs = [e for e, _ in pts]
         ys = [v for _, v in pts]
+        if len(pts) > 2:
+            gaps = sorted((pts[i + 1][0] - pts[i][0]).days for i in range(len(pts) - 1))
+            median_gap = gaps[len(gaps) // 2] or 90
+            plot_x, plot_y = [], []
+            for i, (e, v) in enumerate(pts):
+                if i and (e - pts[i - 1][0]).days > max(1.8 * median_gap, median_gap + 45):
+                    plot_x.append(e - _dt.timedelta(days=1))
+                    plot_y.append(float("nan"))
+                plot_x.append(e)
+                plot_y.append(v)
+        else:
+            plot_x, plot_y = xs, ys
         color = BLUE if s["fmt"] == "money" else GREEN if s["fmt"] == "count" else YELLOW
-        ax.plot(xs, ys, color=color, marker="o", markersize=4, linewidth=1.5)
-        ax.fill_between(xs, ys, alpha=0.08, color=color)
+        ax.plot(plot_x, plot_y, color=color, marker="o", markersize=4, linewidth=1.5)
         yoy = _kpi_yoy(pts, s["period"])
         title = f"{s['label']} — {_fmt_kpi_value(ys[-1], s['fmt'])}"
         title += f"  ({yoy:+.1f}% YoY)" if yoy is not None else "  (YoY n/a)"
+        if str(pts[-1][0]) in (s.get("derived_points") or []):
+            title += "  (latest derived Q4)"
         ax.set_title(title, color=YELLOW, loc="left", fontsize=10)
         ax.grid(True)
-        labels = [_kpi_period_label(e, s["period"]) for e, _ in pts]
         step = max(1, len(pts) // 6)
         ax.set_xticks(xs[::step])
-        ax.set_xticklabels(labels[::step], fontsize=8)
+        ax.set_xticklabels([_kpi_period_label(e, s["period"]) for e in xs[::step]], fontsize=7)
         ax.tick_params(axis="y", labelsize=8)
-        # Bind s by value: the lambda runs at draw time, after the loop
-        # has moved on (late binding would format every axis as the last
-        # series' fmt).
         ax.yaxis.set_major_formatter(
             FuncFormatter(lambda v, _, fmt=s["fmt"]: _fmt_kpi_value(v, fmt))
         )
@@ -1989,15 +2723,18 @@ def render_kpi_chart(ticker: str, series_list: list[dict], out_path: Path) -> Pa
 #  - Fundamentals: SEC EDGAR company facts API (standard taxonomy).
 #    Quarterly values are reported quarters where tagged, else derived
 #    from cumulative YTD chains (Q4 = FY - 9M, cash-flow quarters the
-#    same way). Valuation history aligns month-end price with the last
-#    four reported quarters by period end (filing lag is NOT modelled;
-#    labelled on-chart). Shares = diluted weighted-average shares from
-#    the latest quarter, so P/S, P/B and EV are approximations.
+#    same way); EPS and share counts are never derived by differencing.
+#    Valuation history aligns price (actual last trading day of each
+#    month) with fundamentals by filing date, so no multiple uses a
+#    filing that did not exist yet, and inputs older than ~200 days
+#    are dropped rather than carried forward. Shares = diluted
+#    weighted-average shares, so P/S, P/B and EV are approximations.
 #  - Forward P/E: current value only (yfinance info). No free source
 #    carries historical forward estimates, so no history is drawn.
-#  - Banks (no gross profit / operating income concepts): EV/EBITDA
-#    and FCF are not meaningful, so book/tangible book per share and
-#    ROE take those slots.
+#  - Banks (classified by SEC SIC / industry, with a labelled
+#    heuristic only when neither is available): EV/EBITDA and FCF
+#    are not meaningful, so book/tangible book per share and ROE
+#    take those slots.
 
 FC_CACHE_TTL_SECONDS = 24 * 3600
 
@@ -2029,39 +2766,83 @@ _FC_CONCEPTS = {
     "cash": ["CashAndCashEquivalentsAtCarryingValue"],
     "debt_noncurrent": ["LongTermDebtNoncurrent"],
     "debt_current": ["LongTermDebtCurrent", "DebtCurrent"],
+    "st_borrowings": ["ShortTermBorrowings", "OtherShortTermBorrowings"],
+    "lease_op_current": ["OperatingLeaseLiabilityCurrent"],
+    "lease_fin_current": ["FinanceLeaseLiabilityCurrent"],
+    "lease_op_noncurrent": ["OperatingLeaseLiabilityNoncurrent"],
+    "lease_fin_noncurrent": ["FinanceLeaseLiabilityNoncurrent"],
+    "preferred": ["PreferredStockValue", "PreferredStockCarryingValue"],
+    "minority": ["MinorityInterest"],
+    "st_investments": [
+        "ShortTermInvestments",
+        # NVDA switched its current marketable-securities tag to
+        # DebtSecuritiesCurrent from the quarter ended 2026-01-25;
+        # without it the series froze at 2025-10-26 and EV/EBITDA
+        # was omitted as stale (verified live Dec 11, 2026).
+        "DebtSecuritiesCurrent",
+        "AvailableForSaleSecuritiesCurrent",
+        "MarketableSecuritiesCurrent",
+    ],
     "da": ["DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet"],
 }
 
 
-def _fc_companyfacts(ticker: str) -> dict:
-    """Raw us-gaap facts dict from the company facts API, or {}."""
+def _fc_companyfacts(ticker: str):
+    """(us-gaap facts dict, ok). ok=False on fetch failure so callers
+    can mark the result partial instead of caching an empty success."""
     cik = _ticker_to_cik(ticker)
     if not cik:
-        return {}
+        return {}, False
     try:
-        req = urllib.request.Request(
-            f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", headers=EDGAR_HEADERS
+        data = _sec_fetch_json(
+            f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", timeout=30
         )
-        with urllib.request.urlopen(req, timeout=30) as r:
-            data = json.load(r)
-        return data.get("facts", {}).get("us-gaap", {})
+        gaap = data.get("facts", {}).get("us-gaap", {})
+        return (gaap, True) if isinstance(gaap, dict) and gaap else ({}, False)
     except Exception:
-        return {}
+        return {}, False
+
+
+_FC_EXPECTED_UNITS = {
+    "EarningsPerShareDiluted": "USD/shares",
+    "EarningsPerShareBasic": "USD/shares",
+    "WeightedAverageNumberOfDilutedSharesOutstanding": "shares",
+    "WeightedAverageNumberOfSharesOutstandingBasic": "shares",
+}
+
+
+def _fc_expected_unit(concept: str) -> str:
+    if concept in _FC_EXPECTED_UNITS:
+        return _FC_EXPECTED_UNITS[concept]
+    if "PerShare" in concept:
+        return "USD/shares"
+    if "SharesOutstanding" in concept or concept.endswith("SharesIssued"):
+        return "shares"
+    return "USD"
 
 
 def _fc_rows(gaap: dict, concept: str) -> list[dict]:
-    """All facts for a concept as {start, end, val, filed} dicts,
-    deduped by (start, end) keeping the latest filed value (restated
-    values win). Instant facts have start=None."""
+    """Facts for a concept in its expected unit only (USD, USD/shares
+    for EPS, shares for share counts); a concept tagged only in other
+    units yields no series rather than a wrong-scale one. Deduped by
+    (start, end) keeping the EARLIEST filed value.
+
+    Earliest, not latest: a quarter reappears as a comparative in
+    the same quarter a year later, so the latest filing date is
+    ~12 months after the period end. Valuation aligns by filing
+    date with a ~200-day staleness limit, so a latest-filed point
+    only became usable after it was already stale -- NVDA P/E, P/S,
+    P/B and EV/EBITDA collapsed to 1/1/4/0 monthly points (Dec 11,
+    2026 pilot). The earliest filing is when the value first became
+    knowable, which is also the point-in-time value (later
+    restatements/comparatives do not rewrite history). Equal-filed
+    conflicts for the same period are omitted, not guessed."""
     entry = gaap.get(concept)
     if not entry:
         return []
-    units = entry.get("units", {})
-    rows = []
-    for unit_rows in units.values():
-        rows.extend(unit_rows)
-        break  # first unit only (USD, USD/shares, or shares)
+    rows = entry.get("units", {}).get(_fc_expected_unit(concept), [])
     best: dict = {}
+    conflicts: set = set()
     for v in rows:
         try:
             end = _dt.date.fromisoformat(str(v.get("end"))[:10])
@@ -2069,64 +2850,91 @@ def _fc_rows(gaap: dict, concept: str) -> list[dict]:
             start = _dt.date.fromisoformat(str(v["start"])[:10]) if v.get("start") else None
         except Exception:
             continue
+        if not math.isfinite(val):
+            continue
         key = (start, end)
         filed = str(v.get("filed", ""))
-        if key not in best or filed >= best[key]["filed"]:
+        cur = best.get(key)
+        if cur is None or filed < cur["filed"]:
             best[key] = {"start": start, "end": end, "val": val, "filed": filed}
+            conflicts.discard(key)
+        elif filed == cur["filed"] and val != cur["val"]:
+            conflicts.add(key)
+    for key in conflicts:
+        best.pop(key, None)
     return sorted(best.values(), key=lambda r: (r["end"], r["start"] or r["end"]))
 
 
 def _fc_quarterly(rows: list[dict], derive: bool = True) -> list[tuple]:
-    """Quarterly [(end, value)] from duration facts: reported quarters
-    (80-100 days) plus quarters derived by differencing cumulative YTD
-    chains that share a fiscal-year start (covers Q4 = FY - 9M and
-    cash-flow quarters, which are only filed cumulatively)."""
+    """Quarterly [(end, value, filed_date|None)]: reported quarters
+    (80-100 days, shared _dur_class) plus, when derive, quarters from
+    differencing cumulative YTD chains sharing a fiscal-year start.
+    EPS/share counts pass derive=False (ratios/averages do not
+    difference). Derived points carry the later filing date."""
     quarters: dict = {}
     chains: dict = {}
     for r in rows:
         if r["start"] is None:
             continue
-        dur = (r["end"] - r["start"]).days
-        if 80 <= dur <= 100:
-            quarters[r["end"]] = r["val"]
+        if _dur_class(r["start"], r["end"]) == "qtr":
+            quarters[r["end"]] = (r["val"], r["filed"])
         chains.setdefault(r["start"], []).append(r)
-    if not derive:
-        return sorted(quarters.items())
-    for chain in chains.values():
-        chain.sort(key=lambda r: r["end"])
-        for prev, cur in zip(chain, chain[1:]):
-            gap = (cur["end"] - prev["end"]).days
-            if 80 <= gap <= 100:
-                quarters.setdefault(cur["end"], cur["val"] - prev["val"])
-    return sorted(quarters.items())
+    if derive:
+        for chain in chains.values():
+            chain.sort(key=lambda r: r["end"])
+            for prev, cur in zip(chain, chain[1:]):
+                gap = (cur["end"] - prev["end"]).days
+                if 80 <= gap <= 100:
+                    quarters.setdefault(cur["end"], (cur["val"] - prev["val"], cur["filed"]))
+    out = []
+    for end in sorted(quarters):
+        val, filed = quarters[end]
+        try:
+            filed_d = _dt.date.fromisoformat(str(filed)[:10]) if filed else None
+        except ValueError:
+            filed_d = None
+        out.append((end, val, filed_d))
+    return out
 
 
 def _fc_instant(rows: list[dict]) -> list[tuple]:
-    """Instant [(end, value)] balance-sheet points, one per period end,
-    keeping only quarter-ish spacing (drops stray comparative dates
-    closer than 60 days to the previous kept point, newest wins)."""
-    pts = sorted((r["end"], r["val"]) for r in rows if r["start"] is None)
+    """Instant [(end, value, filed_date|None)] balance-sheet points,
+    quarter-ish spacing (stray comparatives <60d from the previous
+    kept point replace it, newest wins)."""
+    pts = []
+    for r in rows:
+        if r["start"] is not None:
+            continue
+        try:
+            filed_d = _dt.date.fromisoformat(str(r["filed"])[:10]) if r["filed"] else None
+        except ValueError:
+            filed_d = None
+        pts.append((r["end"], r["val"], filed_d))
+    pts.sort()
     kept: list[tuple] = []
-    for end, val in pts:
-        if kept and (end - kept[-1][0]).days < 60:
-            kept[-1] = (end, val)
+    for pt in pts:
+        if kept and (pt[0] - kept[-1][0]).days < 60:
+            kept[-1] = pt
         else:
-            kept.append((end, val))
+            kept.append(pt)
     return kept
 
 
 def _fc_pick_series(gaap: dict, concepts: list[str], kind: str):
-    """First concept (priority order) whose latest period end is within
-    200 days of the freshest candidate. Returns (concept, points)."""
+    """Pick the freshest concept (priority order breaks same-quarter
+    ties within 45 days) and splice older history from the other
+    candidates before the chosen series starts, labelling the switch.
+    Returns (concept_label, [(end, value, filed), ...])."""
     candidates = []
     for concept in concepts:
         rows = _fc_rows(gaap, concept)
         if kind == "quarterly":
-            # Weighted-average share counts are averages, not flows:
-            # differencing cumulative values produces nonsense.
-            pts = _fc_quarterly(
-                rows, derive=concept != "WeightedAverageNumberOfDilutedSharesOutstanding"
+            derive = concept not in (
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "EarningsPerShareDiluted",
+                "EarningsPerShareBasic",
             )
+            pts = _fc_quarterly(rows, derive=derive)
         else:
             pts = _fc_instant(rows)
         if len(pts) >= 4:
@@ -2134,116 +2942,311 @@ def _fc_pick_series(gaap: dict, concepts: list[str], kind: str):
     if not candidates:
         return None, []
     freshest = max(pts[-1][0] for _, pts in candidates)
-    for concept, pts in candidates:
-        if (freshest - pts[-1][0]).days <= 200:
-            return concept, pts
-    return candidates[0]
+    chosen = next(
+        (c for c in candidates if (freshest - c[1][-1][0]).days <= 45),
+        max(candidates, key=lambda c: c[1][-1][0]),
+    )
+    concept, pts = chosen
+    label = concept
+    if len(candidates) > 1:
+        merged = {e: (v, f) for e, v, f in pts}
+        spliced_from = []
+        for other_concept, other_pts in candidates:
+            if other_concept == concept:
+                continue
+            added = False
+            for e, v, f in other_pts:
+                if e < pts[0][0] and e not in merged:
+                    merged[e] = (v, f)
+                    added = True
+            if added:
+                spliced_from.append(other_concept)
+        if spliced_from:
+            pts = [(e, v, f) for e, (v, f) in sorted(merged.items())]
+            label = f"{concept} (+{', '.join(spliced_from)} before {chosen[1][0][0]})"
+    return label, pts
 
 
 def _fc_ttm(pts: list[tuple]) -> list[tuple]:
-    """Trailing-twelve-month sum at each quarter end (needs 4 quarters
-    spanning roughly a year, so gaps do not silently annualise)."""
+    """TTM [(end, sum, filed)] at each quarter end. Every adjacent
+    gap must be 60-120 days and the total span 240-330, so irregular
+    or overlapping points cannot pass as a TTM. Filed is the latest
+    component filing date (when the TTM became knowable)."""
     out = []
-    for i in range(3, len(pts)):
-        window = pts[i - 3 : i + 1]
+    norm = [(p[0], p[1], p[2] if len(p) > 2 else None) for p in pts]
+    for i in range(3, len(norm)):
+        window = norm[i - 3 : i + 1]
+        gaps = [(window[j + 1][0] - window[j][0]).days for j in range(3)]
         span = (window[-1][0] - window[0][0]).days
-        if 240 <= span <= 330:
-            out.append((pts[i][0], sum(v for _, v in window)))
+        if all(60 <= g <= 120 for g in gaps) and 240 <= span <= 330:
+            filed = max((f for _e, _v, f in window if f), default=None)
+            out.append((window[-1][0], sum(v for _e, v, _f in window), filed))
     return out
 
 
-def _fc_asof(pts: list[tuple], when: _dt.date):
-    """Latest value with period end <= when, or None."""
-    val = None
-    for end, v in pts:
-        if end <= when:
-            val = v
-        else:
-            break
-    return val
+def _fc_asof_pt(pts: list[tuple], when: _dt.date, max_age_days: int = 200, by_filed: bool = False):
+    """Latest (end, value) usable at `when`, or None. Inputs older
+    than max_age_days (period end to `when`) are stale and dropped.
+    With by_filed, a point counts only once its filing date has
+    passed (no lookahead); points without a filing date are then
+    unusable."""
+    best = None
+    for p in pts:
+        end, val = p[0], p[1]
+        filed = p[2] if len(p) > 2 else None
+        if by_filed:
+            if filed is None or filed > when:
+                continue
+        elif end > when:
+            continue
+        if (when - end).days > max_age_days:
+            continue
+        if best is None or end > best[0]:
+            best = (end, val)
+    return best
+
+
+def _fc_asof(pts: list[tuple], when: _dt.date, max_age_days: int = 200, by_filed: bool = False):
+    pt = _fc_asof_pt(pts, when, max_age_days, by_filed)
+    return pt[1] if pt else None
+
+
+_FC_INSTANT_NAMES = {
+    "equity",
+    "goodwill",
+    "intangibles",
+    "cash",
+    "debt_noncurrent",
+    "debt_current",
+    "st_borrowings",
+    "lease_op_current",
+    "lease_fin_current",
+    "lease_op_noncurrent",
+    "lease_fin_noncurrent",
+    "preferred",
+    "minority",
+    "st_investments",
+}
+
+
+def _valid_fc_data(data) -> bool:
+    if not isinstance(data, dict) or not isinstance(data.get("series"), dict):
+        return False
+    for pts in data["series"].values():
+        if not isinstance(pts, list):
+            return False
+        for pt in pts:
+            if not (isinstance(pt, (list, tuple)) and len(pt) == 3):
+                return False
+            try:
+                _dt.date.fromisoformat(str(pt[0])[:10])
+                if pt[2]:
+                    _dt.date.fromisoformat(str(pt[2])[:10])
+            except ValueError:
+                return False
+            if _fnum(pt[1]) is None:
+                return False
+    return True
+
+
+def _split_factor_after(splits: list, when) -> float:
+    """Cumulative split ratio for splits after `when` (a date)."""
+    factor = 1.0
+    for split_date, ratio in splits:
+        if when is None or split_date > when:
+            factor *= ratio
+    return factor
+
+
+def _normalize_share_units(pts: list[tuple]) -> tuple[list[tuple], int]:
+    """Rescale share-count points tagged in thousands (or millions)
+    instead of units. Some early filings tag diluted shares in
+    thousands (NVDA 2009-2011: 21,692,280 where neighbours are
+    ~22B split-adjusted), which produced a '+105467% vs 2010'
+    subtitle. A point is rescaled only when it sits within a
+    factor of 2.5 of exactly 1/1000 (or 1000x) of the median of
+    its nearest neighbours -- a unit error, not real issuance.
+    Returns (points, n_rescaled); the caller labels the rescale."""
+    if len(pts) < 5:
+        return pts, 0
+    out = []
+    rescaled = 0
+    all_vals = sorted(v for _e, v, _f in pts if v > 0)
+    global_median = all_vals[len(all_vals) // 2] if all_vals else 0
+    for i, (end, val, filed) in enumerate(pts):
+        neighbours = sorted(
+            v for j, (_e, v, _f) in enumerate(pts) if j != i and abs(j - i) <= 6 and v > 0
+        )
+        # Local median first; global median as fallback for points
+        # inside a cluster of unit errors (their neighbours are
+        # mostly wrong-scale too, so the local median is wrong).
+        medians = []
+        if len(neighbours) >= 4:
+            medians.append(neighbours[len(neighbours) // 2])
+        if global_median > 0:
+            medians.append(global_median)
+        new_val = val
+        if val > 0 and medians:
+            # A point that already agrees with either median scale
+            # is never rescaled: inside a cluster of thousands-
+            # tagged points, the local median is itself wrong-scale
+            # and would otherwise divide a correct point by 1000.
+            if not any(0.4 <= val / median <= 2.5 for median in medians if median > 0):
+                for median in medians:
+                    ratio = val / median if median > 0 else 0
+                    if 0.0004 <= ratio <= 0.0025 and 0.4 <= val * 1000 / median <= 2.5:
+                        new_val = val * 1000
+                        break
+                    if 400 <= ratio <= 2500 and 0.4 <= val / 1000 / median <= 2.5:
+                        new_val = val / 1000
+                        break
+        if new_val != val:
+            rescaled += 1
+        out.append((end, new_val, filed))
+    return out, rescaled
+
+
+def _shares_change_note(pts: list[tuple]) -> str:
+    """' (+x.x% vs YYYY)' for the shares card, measured against the
+    point closest to 10 years before the latest (split-adjusted
+    series), or '' when no sane base exists. A change beyond
+    +/-500% means the base is a unit/split artefact, not issuance,
+    so the percentage is omitted rather than printed absurd."""
+    if len(pts) < 2:
+        return ""
+    last_end, last_val = pts[-1][0], pts[-1][1]
+    if last_val <= 0:
+        return ""
+    target = last_end - _dt.timedelta(days=365 * 10)
+    base = min(pts[:-1], key=lambda p: abs((p[0] - target).days))
+    if abs((base[0] - target).days) > 365 or base[1] <= 0:
+        return ""
+    pct = (last_val / base[1] - 1) * 100
+    if not math.isfinite(pct) or abs(pct) > 500:
+        return ""
+    return f"  ({pct:+.1f}% vs {base[0].year})"
 
 
 def fetch_fiscal(ticker: str) -> dict:
-    """All FC inputs for a ticker, disk-cached 24h in
-    kpi_cache/<TICKER>-fc.json (price history excluded from the cache;
-    it is refetched so drawdown/valuation endpoints stay current)."""
+    """All FC inputs, disk-cached in kpi_cache/<TICKER>-fc.json
+    (price/info/dividends refetched). Series points are
+    (end, value, filed_date|None). Complete successes cache 24h;
+    partial/empty results get only a short negative TTL. Cache
+    reads validate schema, ticker, timestamp and shape; writes are
+    atomic."""
     ticker = ticker.upper()
+    if not _valid_ticker(ticker):
+        return {
+            "ticker": ticker,
+            "series": {},
+            "concepts": {},
+            "price": pd.DataFrame(),
+            "price_source": "none (invalid ticker)",
+            "info": {},
+            "dividends": [],
+            "sec_info": {},
+            "partial": True,
+            "shares_note": None,
+        }
     cache_path = KPI_CACHE_DIR / f"{ticker}-fc.json"
-    fundamentals = None
-    if cache_path.exists():
-        try:
-            cached = json.loads(cache_path.read_text())
-            if time.time() - cached.get("fetched_at", 0) < FC_CACHE_TTL_SECONDS:
-                fundamentals = cached["data"]
-        except Exception:
-            fundamentals = None
+    fundamentals = _load_cache(cache_path, ticker, FC_CACHE_TTL_SECONDS, _valid_fc_data)
+    partial = False
     if fundamentals is None:
-        gaap = _fc_companyfacts(ticker)
+        gaap, ok = _fc_companyfacts(ticker)
+        partial = not ok
         fundamentals = {"concepts": {}, "series": {}}
         for name, concepts in _FC_CONCEPTS.items():
-            kind = (
-                "instant"
-                if name
-                in (
-                    "equity",
-                    "goodwill",
-                    "intangibles",
-                    "cash",
-                    "debt_noncurrent",
-                    "debt_current",
-                )
-                else "quarterly"
-            )
+            kind = "instant" if name in _FC_INSTANT_NAMES else "quarterly"
             concept, pts = _fc_pick_series(gaap, concepts, kind)
             if concept:
                 fundamentals["concepts"][name] = concept
-                fundamentals["series"][name] = [(str(e), v) for e, v in pts]
-        try:
-            KPI_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
-                json.dumps({"ticker": ticker, "fetched_at": time.time(), "data": fundamentals})
-            )
-        except Exception:
-            pass
+                fundamentals["series"][name] = [
+                    [str(e), v, str(f) if f else None] for e, v, f in pts
+                ]
+        if not fundamentals["series"]:
+            partial = True
+        _save_cache(cache_path, ticker, fundamentals, not partial, FC_CACHE_TTL_SECONDS)
+    else:
+        partial = not fundamentals.get("series")
     series = {
-        name: [(_dt.date.fromisoformat(e), v) for e, v in pts]
+        name: [
+            (_dt.date.fromisoformat(e), float(v), _dt.date.fromisoformat(f) if f else None)
+            for e, v, f in pts
+        ]
         for name, pts in fundamentals.get("series", {}).items()
     }
+    ysym = _normalize_ticker(ticker, "yahoo")
     splits = []
     if yf is not None:
         try:
-            sp = yf.Ticker(ticker).splits
+            sp = yf.Ticker(ysym).splits
             if sp is not None and not sp.empty:
-                splits = [(idx.date(), float(v)) for idx, v in sp.items() if float(v) > 0]
+                splits = [(idx.date(), float(v)) for idx, v in sp.items() if _fnum(v)]
         except Exception:
             splits = []
+    # Split adjustment boundary is the filing date, not the period
+    # end: a value as reported at filing already reflects splits up
+    # to that filing, so only splits after the filing still need
+    # applying. (By period end, a pre-split quarter first reported
+    # as a post-split comparative was adjusted twice and then
+    # removed as an outlier.) EPS is adjusted the other way so the
+    # EPS bars stay comparable across a split.
     if splits and series.get("shares_diluted"):
-        adjusted = []
-        for end, v in series["shares_diluted"]:
-            factor = 1.0
-            for split_date, ratio in splits:
-                if split_date > end:
-                    factor *= ratio
-            adjusted.append((end, v * factor))
-        series["shares_diluted"] = adjusted
+        series["shares_diluted"] = [
+            (end, v * _split_factor_after(splits, f or end), f)
+            for end, v, f in series["shares_diluted"]
+        ]
+    if splits and series.get("eps"):
+        series["eps"] = [
+            (end, v / _split_factor_after(splits, f or end), f) for end, v, f in series["eps"]
+        ]
+    shares_note = None
+    if series.get("shares_diluted"):
+        normalized, n_rescaled = _normalize_share_units(series["shares_diluted"])
+        if n_rescaled:
+            series["shares_diluted"] = normalized
+            shares_note = (
+                f"share-count unit normalization rescaled {n_rescaled} point(s) "
+                "tagged in thousands/millions instead of units"
+            )
+    # Share-count cleaning: trailing median only (no future points).
+    # Removals are flagged in shares_note, never silent; outliers are
+    # never silently kept either.
     if series.get("shares_diluted"):
         pts = series["shares_diluted"]
-        cleaned = []
-        for i, (end, v) in enumerate(pts):
-            window = sorted(w for _, w in pts[max(0, i - 4) : i + 5] if w > 0)
-            median = window[len(window) // 2] if window else v
-            if median > 0 and 0.4 <= v / median <= 2.5:
-                cleaned.append((end, v))
-        if len(cleaned) >= 8:
+        cleaned, removed = [], []
+        for i, pt in enumerate(pts):
+            prior = sorted(w for _e, w, _f in pts[max(0, i - 8) : i] if w > 0)
+            if len(prior) >= 4:
+                median = prior[len(prior) // 2]
+                if median > 0 and not (0.4 <= pt[1] / median <= 2.5):
+                    removed.append(pt[0])
+                    continue
+            cleaned.append(pt)
+        note = None
+        if removed and len(cleaned) >= 4:
             series["shares_diluted"] = cleaned
+            note = (
+                f"share-count cleaning removed {len(removed)} outlier point(s) "
+                f"({', '.join(str(d) for d in removed[:4])}) vs trailing median"
+            )
+        elif removed:
+            note = (
+                f"share-count outliers at {', '.join(str(d) for d in removed[:4])} "
+                "retained: too few points to clean safely"
+            )
+        if note:
+            shares_note = f"{shares_note}; {note}" if shares_note else note
     price = _yf_history(ticker, period="max")
     info = fetch_description(ticker)
     dividends = []
     if yf is not None:
         try:
-            div = yf.Ticker(ticker).dividends
+            div = yf.Ticker(ysym).dividends
             if div is not None and not div.empty:
-                dividends = [(idx.date(), float(v)) for idx, v in div.items()]
+                dividends = [
+                    (idx.date(), float(v)) for idx, v in div.items() if _fnum(v) is not None
+                ]
         except Exception:
             dividends = []
     return {
@@ -2254,23 +3257,36 @@ def fetch_fiscal(ticker: str) -> dict:
         "price_source": price.attrs.get("source", "yfinance"),
         "info": info,
         "dividends": dividends,
+        "sec_info": _sec_company_info(ticker),
+        "partial": partial,
+        "shares_note": shares_note,
     }
 
 
 def _fc_monthly_close(price: pd.DataFrame) -> list[tuple]:
-    """Month-end split-adjusted closes [(date, close)], last 15 years."""
-    if price is None or price.empty:
+    """[(actual last trading date of month, close)], last 15 years.
+    The date is a real session date, never a month-end label later
+    than the last close."""
+    if price is None or price.empty or "Close" not in price.columns:
         return []
-    close = price["Close"].dropna()
-    monthly = close.resample("ME").last().dropna()
-    cutoff = monthly.index[-1] - pd.DateOffset(years=15)
-    monthly = monthly[monthly.index >= cutoff]
-    return [(idx.date(), float(v)) for idx, v in monthly.items()]
+    close = pd.to_numeric(price["Close"], errors="coerce").dropna()
+    close = close[close > 0]
+    if close.empty:
+        return []
+    by_month: dict = {}
+    for idx, v in close.items():
+        by_month[(idx.year, idx.month)] = (idx.date(), float(v))
+    monthly = [by_month[k] for k in sorted(by_month)]
+    cutoff = monthly[-1][0] - _dt.timedelta(days=365 * 15)
+    return [(d, v) for d, v in monthly if d >= cutoff]
 
 
 def _fc_valuation_series(data: dict) -> dict:
     """Monthly valuation history: trailing P/E, P/S, P/B, EV/EBITDA,
-    dividend yield. Each is [(date, value)] with only real inputs."""
+    dividend yield. Fundamentals align by filing date (no lookahead),
+    inputs older than ~200 days are dropped, TTM components must
+    share a period end, and balance-sheet components must be present
+    (missing is omitted, never zero) and contemporaneous."""
     s = data["series"]
     monthly = _fc_monthly_close(data["price"])
     out: dict[str, list[tuple]] = {"pe": [], "ps": [], "pb": [], "ev_ebitda": [], "div_yield": []}
@@ -2280,35 +3296,75 @@ def _fc_valuation_series(data: dict) -> dict:
     rev_ttm = _fc_ttm(s.get("revenue", []))
     op_ttm = _fc_ttm(s.get("operating_income", []))
     da_ttm = _fc_ttm(s.get("da", []))
-    shares = s.get("shares_diluted", [])
-    equity = s.get("equity", [])
-    cash = s.get("cash", [])
-    debt_nc = s.get("debt_noncurrent", [])
-    debt_c = s.get("debt_current", [])
     dividends = data.get("dividends", [])
+    ev_debt_names = [
+        "debt_noncurrent",
+        "debt_current",
+        "st_borrowings",
+        "lease_op_current",
+        "lease_fin_current",
+        "lease_op_noncurrent",
+        "lease_fin_noncurrent",
+        "preferred",
+        "minority",
+    ]
+
+    def asof(name, when):
+        return _fc_asof_pt(s.get(name, []), when, by_filed=True)
+
+    def close_enough(a, b, days=100):
+        return a is not None and b is not None and abs((a[0] - b[0]).days) <= days
+
     for when, px in monthly:
-        sh = _fc_asof(shares, when)
-        ni = _fc_asof(ni_ttm, when)
-        if sh and ni and ni > 0:
-            out["pe"].append((when, px * sh / ni))
-        rev = _fc_asof(rev_ttm, when)
-        if sh and rev and rev > 0:
-            out["ps"].append((when, px * sh / rev))
-        eq = _fc_asof(equity, when)
-        if sh and eq and eq > 0:
-            out["pb"].append((when, px / (eq / sh)))
-        op = _fc_asof(op_ttm, when)
-        da = _fc_asof(da_ttm, when)
-        if sh and op is not None and da is not None and (op + da) > 0:
-            ev = px * sh + (_fc_asof(debt_nc, when) or 0) + (_fc_asof(debt_c, when) or 0)
-            ev -= _fc_asof(cash, when) or 0
-            out["ev_ebitda"].append((when, ev / (op + da)))
+        sh = asof("shares_diluted", when)
+        ni = _fc_asof_pt(ni_ttm, when, by_filed=True)
+        if sh and ni and ni[1] > 0 and close_enough(sh, ni):
+            out["pe"].append((when, px * sh[1] / ni[1]))
+        rev = _fc_asof_pt(rev_ttm, when, by_filed=True)
+        if sh and rev and rev[1] > 0 and close_enough(sh, rev):
+            out["ps"].append((when, px * sh[1] / rev[1]))
+        eq = asof("equity", when)
+        if sh and eq and eq[1] > 0 and close_enough(sh, eq):
+            out["pb"].append((when, px / (eq[1] / sh[1])))
+        op = _fc_asof_pt(op_ttm, when, by_filed=True)
+        da = _fc_asof_pt(da_ttm, when, by_filed=True)
+        cash = asof("cash", when)
+        debt_nc, debt_c = asof("debt_noncurrent", when), asof("debt_current", when)
+        if (
+            sh
+            and op
+            and da
+            and op[0] == da[0]
+            and (op[1] + da[1]) > 0
+            and cash
+            and debt_nc
+            and debt_c
+            and close_enough(sh, op)
+            and close_enough(cash, op)
+            and close_enough(debt_nc, op)
+            and close_enough(debt_c, op)
+        ):
+            ev = px * sh[1] + debt_nc[1] + debt_c[1] - cash[1]
+            usable = True
+            for name in ev_debt_names[2:]:
+                if s.get(name):  # concept exists for this issuer
+                    comp = asof(name, when)
+                    if comp is None or not close_enough(comp, op):
+                        usable = False
+                        break
+                    ev += comp[1]
+            if usable and s.get("st_investments"):
+                comp = asof("st_investments", when)
+                if comp is None or not close_enough(comp, op):
+                    usable = False
+                else:
+                    ev -= comp[1]
+            if usable:
+                out["ev_ebitda"].append((when, ev / (op[1] + da[1])))
         if dividends and px > 0:
             ttm_div = sum(v for d, v in dividends if when - _dt.timedelta(days=365) < d <= when)
             if ttm_div > 0:
                 out["div_yield"].append((when, ttm_div / px * 100))
-    # Valuation history is only meaningful once fundamentals exist;
-    # trim each series to the last 10 years for readability.
     for key, pts in out.items():
         if pts:
             cutoff = pts[-1][0] - _dt.timedelta(days=365 * 10)
@@ -2341,27 +3397,40 @@ def _fc_card(ax, title: str, subtitle: str, sub_color: str = WHITE):
 
 
 def _fc_date_ticks(ax, dates: list):
+    """Ticks on a real date axis (points plot vs actual dates)."""
     if not dates:
         return
     step = max(1, len(dates) // 5)
     idx = list(range(0, len(dates), step))
-    ax.set_xticks(idx)
-    ax.set_xticklabels([dates[i].strftime("%Y") for i in idx], fontsize=8)
+    ax.set_xticks([dates[i] for i in idx])
+    ax.set_xticklabels([dates[i].strftime("%Y-%m") for i in idx], fontsize=7)
 
 
 def _fc_line_card(ax, title, pts, fmt, color=BLUE, avg_line=False, fill=True):
-    """Smooth line card for a [(date, value)] series. Returns subtitle."""
-    dates = [d for d, _ in pts]
-    vals = [v for _, v in pts]
-    x = list(range(len(pts)))
-    ax.plot(x, vals, color=color, linewidth=1.8)
+    """Line card for a [(date, value, ...)] series, plotted against
+    actual dates with breaks across large gaps. Returns subtitle."""
+    dates = [p[0] for p in pts]
+    vals = [p[1] for p in pts]
+    plot_x, plot_y = [], []
+    if len(pts) > 2:
+        gaps = sorted((dates[i + 1] - dates[i]).days for i in range(len(dates) - 1))
+        median_gap = gaps[len(gaps) // 2] or 30
+        for i, (d, v) in enumerate(zip(dates, vals)):
+            if i and (d - dates[i - 1]).days > max(2.5 * median_gap, median_gap + 120):
+                plot_x.append(d - _dt.timedelta(days=1))
+                plot_y.append(float("nan"))
+            plot_x.append(d)
+            plot_y.append(v)
+    else:
+        plot_x, plot_y = dates, vals
+    ax.plot(plot_x, plot_y, color=color, linewidth=1.8)
     if fill:
-        ax.fill_between(x, vals, min(vals), color=color, alpha=0.10)
+        ax.fill_between(plot_x, plot_y, min(vals), color=color, alpha=0.10)
     if avg_line and len(vals) >= 12:
         avg = sum(vals) / len(vals)
         ax.axhline(avg, color=MUTED, linewidth=1, linestyle="--")
         ax.text(
-            len(vals) - 1,
+            dates[-1],
             avg,
             f" avg {fmt(avg)}",
             color=MUTED,
@@ -2374,14 +3443,13 @@ def _fc_line_card(ax, title, pts, fmt, color=BLUE, avg_line=False, fill=True):
 
 
 def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
-    """Quarterly bar card (last 12 quarters) with value labels and
-    optional YoY % labels. Returns subtitle with latest + YoY."""
-    pts = pts[-12:]
+    """Quarterly bar card (last 12 quarters) at actual period-end
+    dates. Returns subtitle with latest + YoY."""
+    pts = [(p[0], p[1]) for p in pts[-12:]]
     dates = [d for d, _ in pts]
     vals = [v for _, v in pts]
-    x = list(range(len(pts)))
     colors = [color if v >= 0 else RED for v in vals]
-    ax.bar(x, vals, color=colors, width=0.62)
+    ax.bar(dates, vals, color=colors, width=55)
     top = max(vals) if vals else 0
     bottom = min(vals) if vals else 0
     span = (top - bottom) or 1
@@ -2393,7 +3461,7 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
             if yoy is not None:
                 label += f"\n{yoy:+.0f}%"
         ax.text(
-            i,
+            d,
             v + span * 0.03 if v >= 0 else v - span * 0.03,
             label.replace("$", r"\$"),
             color=WHITE,
@@ -2405,8 +3473,10 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
 
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _fmt_compact(v)))
     step = max(1, len(dates) // 6)
-    ax.set_xticks(x[::step])
-    ax.set_xticklabels([_kpi_period_label(dates[i], "quarterly") for i in x[::step]], fontsize=7)
+    ax.set_xticks(dates[::step])
+    ax.set_xticklabels(
+        [_kpi_period_label(dates[i], "quarterly") for i in range(0, len(dates), step)], fontsize=6
+    )
     yoy = _kpi_yoy(pts, "quarterly")
     sub = fmt(vals[-1])
     if yoy is not None:
@@ -2414,6 +3484,7 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
     return sub
 
 
+@_render_locked
 def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, list[str]]:
     """Fiscal.ai-style chart grid (max 12 cards). Returns
     (png_path, table_lines) where table_lines carry each card's latest
@@ -2422,7 +3493,8 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
     from matplotlib.ticker import FuncFormatter
 
     _mpl_style()
-    s = data["series"]
+    # Valuation uses (end, value, filed) triples; cards use pairs.
+    s = {name: [(p[0], p[1]) for p in pts] for name, pts in data["series"].items()}
     info = data.get("info", {})
     val = _fc_valuation_series(data)
     rev_latest = s["revenue"][-1][0] if s.get("revenue") else None
@@ -2431,7 +3503,26 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         pts = s.get(name, [])
         return bool(pts) and rev_latest is not None and (rev_latest - pts[-1][0]).days <= 200
 
-    is_bank = not _current("gross_profit") and not _current("operating_income")
+    # Bank classification: SEC SIC / industry first; the old
+    # no-gross-profit heuristic only as a labelled fallback, and
+    # only when revenue is present (missing revenue is a data gap,
+    # not a bank).
+    sec_info = data.get("sec_info", {}) or {}
+    sic = str(sec_info.get("sic", ""))
+    industry = str(info.get("industry", "") or sec_info.get("sic_description", ""))
+    if sic.isdigit() and 6000 <= int(sic) <= 6199:
+        is_bank, bank_label = True, f"bank (SIC {sic})"
+    elif "bank" in industry.lower():
+        is_bank, bank_label = True, f"bank (industry: {industry})"
+    elif sic or industry:
+        is_bank, bank_label = False, ""
+    elif s.get("revenue") and not _current("gross_profit") and not _current("operating_income"):
+        is_bank = True
+        bank_label = (
+            "bank-like (heuristic: no gross profit/operating income tagged; SIC unavailable)"
+        )
+    else:
+        is_bank, bank_label = False, ""
     cards: list[tuple[str, callable]] = []
     lines: list[str] = []
     omitted: list[str] = []
@@ -2461,9 +3552,8 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         def draw_dd(ax, pts=pts, cur_dd=cur_dd, ath_price=ath_price, ath_date=ath_date):
             dates = [d for d, _ in pts]
             vals = [v for _, v in pts]
-            x = list(range(len(pts)))
-            ax.plot(x, vals, color=RED, linewidth=1.4)
-            ax.fill_between(x, vals, 0, color=RED, alpha=0.22)
+            ax.plot(dates, vals, color=RED, linewidth=1.4)
+            ax.fill_between(dates, vals, 0, color=RED, alpha=0.22)
             ax.axhline(0, color=MUTED, linewidth=0.8)
             _fc_date_ticks(ax, dates)
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
@@ -2478,36 +3568,48 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
     else:
         omitted.append("Drawdown from all-time high (no price history)")
 
-    # 2. Historical trailing P/E + current forward P/E.
-    if len(val["pe"]) >= 12:
-        fwd_pe = info.get("forwardPE")
-        fwd_eps = info.get("forwardEps")
+    # 2. Historical trailing P/E + current forward P/E marker.
+    fwd_pe = _fnum(info.get("forwardPE"))
+    if fwd_pe is not None and fwd_pe <= 0:
+        fwd_pe = None
+    fwd_eps = _fnum(info.get("forwardEps"))
+    if len(val["pe"]) >= 12 or fwd_pe is not None:
 
-        def draw_pe(ax, pts=val["pe"], fwd_pe=fwd_pe, fwd_eps=fwd_eps):
-            sub = _fc_line_card(ax, "P/E", pts, mult, color=YELLOW, avg_line=True)
-            if fwd_pe:
-                ax.axhline(fwd_pe, color=GREEN, linewidth=1.2, linestyle=":")
+        def draw_pe(ax, pts=val["pe"], fwd_pe=fwd_pe):
+            if len(pts) >= 2:
+                sub = _fc_line_card(ax, "P/E", pts, mult, color=YELLOW, avg_line=True)
+                sub += " trailing"
+                marker_date = pts[-1][0]
+            else:
+                sub = "trailing n/a"
+                marker_date = _dt.datetime.now(ZoneInfo("America/New_York")).date()
+                ax.set_xlim(marker_date - _dt.timedelta(days=365), marker_date)
+            if fwd_pe is not None:
+                # Current-only marker at the latest date, never a
+                # line spanning trailing history.
+                ax.scatter([marker_date], [fwd_pe], color=GREEN, marker="D", s=45, zorder=5)
                 ax.text(
-                    len(pts) - 1,
+                    marker_date,
                     fwd_pe,
-                    f" fwd {fwd_pe:.1f}x",
+                    f" fwd {fwd_pe:.1f}x (current)",
                     color=GREEN,
                     fontsize=8,
                     va="bottom",
                     ha="right",
                 )
-                sub += f" trailing  |  {fwd_pe:.1f}x forward (current only)"
+                sub += f"  |  {fwd_pe:.1f}x forward (current only)"
             _fc_card(ax, "Price / earnings (trailing)", sub)
 
         cards.append(("P/E (trailing)", draw_pe))
+        trailing_s = f"{val['pe'][-1][1]:>10.1f}x" if val["pe"] else f"{'n/a':>10}"
         lines.append(
-            f"  {'P/E trailing':<34}{val['pe'][-1][1]:>10.1f}x"
+            f"  {'P/E trailing':<34}{trailing_s}"
             + (
                 f"  forward {fwd_pe:.1f}x (fwd EPS {fwd_eps}, yfinance info, current only)"
-                if fwd_pe
+                if fwd_pe is not None
                 else "  forward n/a"
             )
-            + "  [mkt cap / TTM net income, diluted shares approx, EDGAR]"
+            + "  [mkt cap / TTM net income by filing date, diluted shares approx, EDGAR]"
         )
     else:
         omitted.append("Historical P/E (TTM EPS history too thin or negative)")
@@ -2532,7 +3634,10 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         # ROE (TTM net income / latest equity) replaces EV/EBITDA.
         ni_ttm = _fc_ttm(s.get("net_income", []))
         roe_pts = []
-        for end, ni in ni_ttm:
+        # _fc_ttm points are (end, value, filed) triples even when
+        # the input series was pairs -- unpack all three (the COF
+        # FC pilot crash: 'too many values to unpack (expected 2)').
+        for end, ni, _filed in ni_ttm:
             eq = _fc_asof(s.get("equity", []), end)
             if eq and eq > 0:
                 roe_pts.append((end, ni / eq * 100))
@@ -2549,7 +3654,7 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
             )
         else:
             omitted.append("ROE (history too thin)")
-        omitted.append("EV/EBITDA (not meaningful for a bank balance sheet)")
+        omitted.append(f"EV/EBITDA (not meaningful for a {bank_label} balance sheet)")
     elif len(val["ev_ebitda"]) >= 12:
 
         def draw_ev(ax, pts=val["ev_ebitda"]):
@@ -2618,8 +3723,9 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         def draw_margins(ax, margin_pts=margin_pts):
             subs = []
             for label, mp, color in margin_pts:
-                x = list(range(len(mp)))
-                ax.plot(x, [v for _, v in mp], color=color, linewidth=1.8, label=label)
+                ax.plot(
+                    [d for d, _ in mp], [v for _, v in mp], color=color, linewidth=1.8, label=label
+                )
                 subs.append(f"{label} {mp[-1][1]:.1f}%")
             _fc_date_ticks(ax, [d for d, _ in margin_pts[-1][1]])
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
@@ -2654,7 +3760,7 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         else:
             omitted.append("FCF bars (cash-flow quarters too thin)")
     elif is_bank:
-        omitted.append("FCF (not meaningful for a bank balance sheet)")
+        omitted.append(f"FCF (not meaningful for a {bank_label} balance sheet)")
     else:
         omitted.append("FCF bars (operating cash flow / capex not tagged)")
 
@@ -2670,10 +3776,10 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
             _fc_card(ax, "Diluted shares outstanding", sub)
 
         cards.append(("Diluted shares outstanding", draw_shares))
-        first, last = sh_pts[0][1], sh_pts[-1][1]
+        last = sh_pts[-1][1]
         lines.append(
-            f"  {'Diluted shares':<34}{_fmt_compact(last):>10}  "
-            f"({(last / first - 1) * 100:+.1f}% vs {sh_pts[0][0].year})  [EDGAR]"
+            f"  {'Diluted shares':<34}{_fmt_compact(last):>10}"
+            f"{_shares_change_note(s['shares_diluted'])}  [EDGAR]"
         )
     else:
         omitted.append("Shares outstanding (history too thin)")
@@ -2701,23 +3807,26 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         if not sh:
             continue
         bvps.append((end, eq / sh))
-        gw = _fc_asof(s.get("goodwill", []), end) or 0
-        intang = _fc_asof(s.get("intangibles", []), end) or 0
-        if gw or intang:
+        gw = _fc_asof(s.get("goodwill", []), end)
+        intang = _fc_asof(s.get("intangibles", []), end)
+        if gw is not None and intang is not None:
             tbvps.append((end, (eq - gw - intang) / sh))
     bvps, tbvps = bvps[-40:], tbvps[-40:]
     if len(bvps) >= 8:
 
         def draw_bv(ax, bvps=bvps, tbvps=tbvps):
-            x = list(range(len(bvps)))
-            ax.plot(x, [v for _, v in bvps], color=BLUE, linewidth=1.8, label="Book")
+            ax.plot(
+                [d for d, _ in bvps], [v for _, v in bvps], color=BLUE, linewidth=1.8, label="Book"
+            )
             sub = f"Book ${bvps[-1][1]:,.2f}"
             if len(tbvps) >= 8:
-                # Align tangible points onto the book-value x axis by date.
-                pos = {d: i for i, (d, _) in enumerate(bvps)}
-                tx = [pos[d] for d, _ in tbvps if d in pos]
-                ty = [v for d, v in tbvps if d in pos]
-                ax.plot(tx, ty, color=ORANGE, linewidth=1.8, label="Tangible")
+                ax.plot(
+                    [d for d, _ in tbvps],
+                    [v for _, v in tbvps],
+                    color=ORANGE,
+                    linewidth=1.8,
+                    label="Tangible",
+                )
                 sub += f"  |  Tangible ${tbvps[-1][1]:,.2f}"
                 ax.legend(
                     loc="best",
@@ -2760,6 +3869,10 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
     fig.tight_layout(rect=[0, 0, 1, 0.97])
     fig.savefig(out_path, facecolor="black")
     plt.close(fig)
+    if data.get("shares_note"):
+        lines.append(f"  Note: {data['shares_note']}")
+    if data.get("partial"):
+        lines.append("  Note: fundamentals fetch was partial; result cached only briefly.")
     if omitted:
         lines.append("  Omitted (no reliable data — not invented):")
         lines.extend(f"  - {o}" for o in omitted)
@@ -2767,95 +3880,194 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
 
 
 # ---------------------------------------------------------------- backtest
-# Engine untouched: 0.1% fee + 0.1% slippage, next-bar fills, last 30%
-# out-of-sample. See backtest_sma() docstring.
+# 0.1% fee + 0.1% slippage per side, signal on close t, fill at open
+# t+1, last 30% of the evaluated sample out-of-sample. See
+# backtest_sma() docstring.
 
 
 def _metrics(equity: pd.Series) -> dict:
-    """CAGR, max drawdown, Sharpe (annualised, rf=0) for an equity curve."""
+    """CAGR, max drawdown, Sharpe (annualised, rf=0), total return.
+    Non-positive equity ratios and zero-variance returns yield NaN
+    (rendered n/a), never complex/negative-power artefacts."""
+    nan = float("nan")
     eq = equity.dropna()
-    if len(eq) < 2:
-        return {
-            "cagr": float("nan"),
-            "mdd": float("nan"),
-            "sharpe": float("nan"),
-            "total_return": float("nan"),
-        }
+    eq = eq[eq.apply(lambda v: math.isfinite(float(v)))]
+    if len(eq) < 2 or float(eq.iloc[0]) <= 0:
+        return {"cagr": nan, "mdd": nan, "sharpe": nan, "total_return": nan}
     rets = eq.pct_change().dropna()
     years = max((eq.index[-1] - eq.index[0]).days / 365.25, 1e-9)
-    cagr = (eq.iloc[-1] / eq.iloc[0]) ** (1.0 / years) - 1.0
-    dd = (eq / eq.cummax() - 1.0).min()
-    sharpe = (rets.mean() / rets.std() * math.sqrt(252)) if rets.std() else float("nan")
-    return {
-        "cagr": cagr,
-        "mdd": dd,
-        "sharpe": sharpe,
-        "total_return": eq.iloc[-1] / eq.iloc[0] - 1.0,
-    }
+    ratio = float(eq.iloc[-1] / eq.iloc[0])
+    cagr = ratio ** (1.0 / years) - 1.0 if ratio > 0 else nan
+    dd = float((eq / eq.cummax() - 1.0).min())
+    std = float(rets.std()) if len(rets) > 1 else nan
+    sharpe = float(rets.mean() / std * math.sqrt(252)) if std and math.isfinite(std) else nan
+    return {"cagr": cagr, "mdd": dd, "sharpe": sharpe, "total_return": ratio - 1.0}
 
 
 def backtest_sma(
     ticker: str, fast: int = 50, slow: int = 200, fee: float = 0.001, slippage: float = 0.001
 ) -> dict:
-    """SMA crossover, 10y daily data, next-bar fills, 0.1% fee + 0.1%
-    slippage per trade, last 30% held out as out-of-sample only.
+    """SMA crossover backtest, requested 10y daily data (actual span
+    reported, never labelled 10y when shorter).
 
-    Engine: plain pandas (exact next-bar fills via shift). If vectorbt is
-    installed it is used to cross-check the rule equity curve and the
-    reported numbers are the pandas ones (documented in README.md).
+    Fill economics (true next-bar): signal from close t, fill at
+    open t+1, earn open t+1 -> open t+2 while held. The overnight
+    gap from signal close to fill open is never earned, on entries
+    or exits. When OHLC opens are unavailable, fills fall back to
+    the next close (signal t earns close t+1 -> close t+2), which
+    also excludes the gap. Returns use Adj Close when available
+    (dividends credited; opens scaled by the Adj/Close factor),
+    else Close with dividends excluded; the series used is reported
+    in 'price_series' and the fill model in 'fill'.
+
+    Costs: fee+slippage per side on every position change, charged
+    to both the rule and buy & hold (entry + forced final exit).
+    Warmup (first `slow` bars) is excluded from both curves and the
+    CAGR clock. Last 30% of the evaluated period is out-of-sample,
+    rebased on the bar before the split so the boundary return and
+    any boundary trade cost are counted. 'n_trades' counts position
+    changes (entries + exits, excluding the forced final close);
+    see 'trades_definition'. Plain pandas engine; no vectorbt.
     """
+    if (
+        not isinstance(fast, int)
+        or isinstance(fast, bool)
+        or not isinstance(slow, int)
+        or isinstance(slow, bool)
+        or not (1 <= fast < slow)
+    ):
+        return {
+            "error": f"invalid SMA periods fast={fast!r} slow={slow!r} (need 1 <= fast < slow)",
+            "ticker": ticker,
+            "fast": fast,
+            "slow": slow,
+        }
+    if (
+        _fnum(fee) is None
+        or _fnum(slippage) is None
+        or fee < 0
+        or slippage < 0
+        or fee + slippage >= 0.1
+    ):
+        return {"error": "invalid fee/slippage", "ticker": ticker, "fast": fast, "slow": slow}
+    if not _valid_ticker(ticker):
+        return {"error": f"invalid ticker {ticker!r}", "ticker": ticker, "fast": fast, "slow": slow}
     df = _yf_history(ticker, period="10y")
-    if df.empty or len(df) < slow + 30:
+    if df.empty or "Close" not in df.columns or len(df) < slow + 30:
         return {
             "error": f"Not enough history for {ticker} "
-            f"(got {len(df)} bars, need >{slow + 30}). "
+            f"(got {len(df)} bars, need at least {slow + 30}). "
             f"Source: {df.attrs.get('source', 'unknown')}",
             "ticker": ticker,
             "fast": fast,
             "slow": slow,
         }
-    close = df["Close"].dropna()
+    d = df.copy()
+    for col in ("Open", "Close", "Adj Close"):
+        if col in d.columns:
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+    d = d.dropna(subset=["Close"])
+    d = d[(d["Close"] > 0) & d["Close"].apply(lambda v: math.isfinite(float(v)))]
+    close = d["Close"]
+    if len(close) < slow + 30:
+        return {
+            "error": f"Not enough valid bars for {ticker} (got {len(close)})",
+            "ticker": ticker,
+            "fast": fast,
+            "slow": slow,
+        }
+    adj = d["Adj Close"] if "Adj Close" in d.columns else None
+    use_adj = (
+        adj is not None and adj.notna().sum() >= len(close) * 0.95 and (adj.dropna() > 0).all()
+    )
+    ret_close = adj.reindex(close.index).ffill() if use_adj else close
+    price_series = (
+        "Adj Close (total return, dividends credited)"
+        if use_adj
+        else "Close (price only, dividends excluded)"
+    )
     sma_f = close.rolling(fast).mean()
     sma_s = close.rolling(slow).mean()
-    signal = (sma_f > sma_s).astype(int)  # 1 when fast > slow
-    pos = signal.shift(1).fillna(0)  # fill on the NEXT bar
-    # Trade when position changes; fee+slippage charged on the traded notional.
-    trades = pos.diff().abs().fillna(0)
-    strat_rets = pos * close.pct_change().fillna(0) - trades * (fee + slippage)
-    bh_rets = close.pct_change().fillna(0)
-    strat_eq = (1 + strat_rets).cumprod()
-    bh_eq = (1 + bh_rets).cumprod()
-    n = len(close)
-    split = int(n * 0.7)
-    out = {
+    signal = (sma_f > sma_s).astype(float)
+    signal[sma_s.isna()] = float("nan")
+
+    opens = d["Open"] if "Open" in d.columns else None
+    use_open = (
+        opens is not None
+        and opens.reindex(close.index).notna().sum() >= len(close) * 0.95
+        and (opens.dropna() > 0).all()
+    )
+    cost = fee + slippage
+    if use_open:
+        factor = (ret_close / close).replace([float("inf"), float("-inf")], float("nan")).ffill()
+        open_adj = (opens.reindex(close.index) * factor).ffill()
+        # Return indexed at bar t is open[t-1] -> open[t], held per
+        # signal at close t-2 (fill open t-1). Gap close t-2 ->
+        # open t-1 is excluded.
+        bar_rets = open_adj.pct_change()
+        pos = signal.shift(2)
+        fill = "next open (signal close t, fill open t+1)"
+    else:
+        bar_rets = ret_close.pct_change()
+        pos = signal.shift(2)  # fill at next close t+1, earn t+1 -> t+2
+        fill = "next close (opens unavailable; signal close t, fill close t+1)"
+    # Evaluated period starts at the first bar a position can be
+    # held; equity is 1.0 on the entry bar before it.
+    first_ret = slow + 1  # signal at slow-1, first earned return here
+    idx = close.index
+    pos_eval = pos.iloc[first_ret:].fillna(0.0)
+    rets_eval = bar_rets.iloc[first_ret:].fillna(0.0)
+    changes = pos_eval.diff()
+    changes.iloc[0] = pos_eval.iloc[0]  # entry from flat at evaluation start
+    strat_rets = (1.0 + pos_eval * rets_eval) * (1.0 - changes.abs() * cost) - 1.0
+    bh_rets = rets_eval.copy()
+    bh_rets.iloc[0] = (1.0 + rets_eval.iloc[0]) * (1.0 - cost) - 1.0  # entry cost
+    # Forced final liquidation for both, cost on the final bar.
+    if pos_eval.iloc[-1] > 0:
+        strat_rets.iloc[-1] = (1.0 + strat_rets.iloc[-1]) * (1.0 - cost) - 1.0
+    bh_rets.iloc[-1] = (1.0 + bh_rets.iloc[-1]) * (1.0 - cost) - 1.0
+    base_date = idx[first_ret - 1]
+    strat_eq = pd.concat([pd.Series([1.0], index=[base_date]), (1.0 + strat_rets).cumprod()])
+    bh_eq = pd.concat([pd.Series([1.0], index=[base_date]), (1.0 + bh_rets).cumprod()])
+    n_eval = len(strat_eq)
+    split = int(n_eval * 0.7)
+    split = min(max(split, 2), n_eval - 1)
+    n_trades = int((changes.abs() > 0).sum())
+    n_entries = int((changes > 0).sum())
+    actual_years = (idx[-1] - base_date).days / 365.25
+    return {
         "ticker": ticker,
         "fast": fast,
         "slow": slow,
-        "bars": n,
-        "start": str(close.index[0].date()),
-        "end": str(close.index[-1].date()),
-        "split_date": str(close.index[split].date()),
-        "n_trades": int((trades > 0).sum()),
+        "bars": n_eval - 1,
+        "total_bars": len(close),
+        "warmup_bars": slow,
+        "actual_years": actual_years,
+        "start": str(base_date.date()),
+        "end": str(idx[-1].date()),
+        "split_date": str(strat_eq.index[split].date()),
+        "oos_base_date": str(strat_eq.index[split - 1].date()),
+        "n_trades": n_trades,
+        "n_entries": n_entries,
+        "trades_definition": (
+            "position changes (entries + exits) in the evaluated period, "
+            "excluding the forced final liquidation"
+        ),
+        "fill": fill,
+        "price_series": price_series,
+        "cost_per_side": cost,
         "source": df.attrs.get("source", "yfinance"),
         "in_sample": {
             "rule": _metrics(strat_eq.iloc[:split]),
             "buy_hold": _metrics(bh_eq.iloc[:split]),
         },
         "out_of_sample": {
-            "rule": _metrics(strat_eq.iloc[split:] / strat_eq.iloc[split]),
-            "buy_hold": _metrics(bh_eq.iloc[split:] / bh_eq.iloc[split]),
+            "rule": _metrics(strat_eq.iloc[split - 1 :] / strat_eq.iloc[split - 1]),
+            "buy_hold": _metrics(bh_eq.iloc[split - 1 :] / bh_eq.iloc[split - 1]),
         },
         "equity_rule": strat_eq,
         "equity_bh": bh_eq,
     }
-    # Cross-check with vectorbt when available (same shifted signals).
-    try:
-        import vectorbt as vbt  # noqa: F401  (heavy import, lazy on purpose)
-
-        out["vectorbt_available"] = True
-    except Exception:
-        out["vectorbt_available"] = False
-    return out
 
 
 # ---------------------------------------------------------------- Textual UI
@@ -2866,6 +4078,7 @@ Screen { background: black; color: #FFFFFF; }
 #cmd { dock: top; height: 3; border: solid #333333; background: black; }
 #cmd Input { background: black; color: #FFFFFF; border: none; }
 #ticker_header { dock: top; height: 1; background: black; display: none; }
+#world_panel { display: none; height: 16; border: solid #333333; background: black; padding: 0 1; }
 #chart_wrap { display: none; height: 28; border: solid #333333; background: black; }
 #body { height: 1fr; border: solid #333333; background: black; padding: 0 1; }
 #status { dock: bottom; height: 1; background: black; color: #FFFFFF; }
@@ -2897,10 +4110,12 @@ HELP_TEXT = """COMMANDS  (case-insensitive, type in the top command line, Enter 
   <TICKER> HCP             daily price changes (last 10 sessions)
   WEI                      world equity indices
   ECO                      economic calendar (FRED key required)
-  BT <TICKER> SMA <F> <S>  backtest SMA crossover over 10y
-                           0.1% fee + 0.1% slippage, next-bar fills,
-                           last 30% out-of-sample only
-  WORLD                    world panel (indices, futures, FX, 10y, BTC, ETH)
+  BT <TICKER> SMA <F> <S>  backtest SMA crossover (requested 10y,
+                           actual span reported) 0.1% fee + 0.1%
+                           slippage per side, signal close t filled
+                           at open t+1, last 30% out-of-sample only
+  WORLD / WEI              world panel (indices, futures, FX, 10y,
+                           BTC, ETH), refreshed in place every 60s
   HELP                     this list
   Q / QUIT                 exit
 Default ticker: NVDA.  Examples: NVDA GP, NVDA GF, AAPL DES, BT NVDA SMA 50 200
@@ -2908,15 +4123,18 @@ Default ticker: NVDA.  Examples: NVDA GP, NVDA GF, AAPL DES, BT NVDA SMA 50 200
 
 
 def _pct(x):
-    return "n/a" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:+.2f}%"
+    v = _fnum(x)
+    return "n/a" if v is None else f"{v:+.2f}%"
 
 
 def _money(x):
-    return "n/a" if x is None else f"{x:,.2f}"
+    v = _fnum(x)
+    return "n/a" if v is None else f"{v:,.2f}"
 
 
 def _chg_style(x) -> str:
-    return GREEN if x is not None and x > 0 else RED if x is not None and x < 0 else WHITE
+    v = _fnum(x)
+    return GREEN if v is not None and v > 0 else RED if v is not None and v < 0 else WHITE
 
 
 def _provider_code(publisher: str) -> str:
@@ -2948,13 +4166,17 @@ def _provider_code(publisher: str) -> str:
 
 
 def _fmt_num(x, digits: int = 0) -> str:
-    if x is None or (isinstance(x, float) and math.isnan(x)):
+    v = _fnum(x)
+    if v is None:
         return "n/a"
-    if abs(x) >= 1e9:
-        return f"{x / 1e9:,.{digits}f}B"
-    if abs(x) >= 1e6:
-        return f"{x / 1e6:,.{digits}f}M"
-    return f"{x:,.{digits}f}"
+    if abs(v) >= 1e9:
+        return f"{v / 1e9:,.{digits}f}B"
+    if abs(v) >= 1e6:
+        return f"{v / 1e6:,.{digits}f}M"
+    return f"{v:,.{digits}f}"
+
+
+_CMD_GEN: contextvars.ContextVar = contextvars.ContextVar("cmd_gen", default=None)
 
 
 class TerminalApp(App):
@@ -2971,7 +4193,12 @@ class TerminalApp(App):
         self.header_ticker: str | None = None
         self.header_quote: tuple | None = None  # (price, prev_close, chg_pct)
         self.header_stale = False
+        self.header_last_ok: float | None = None
+        self.header_attempted = False
         self._header_timer = None
+        self._header_inflight = False
+        self._world_inflight = False
+        self._cmd_gen = 0
 
     def compose(self):
         from textual.containers import Vertical
@@ -2982,6 +4209,7 @@ class TerminalApp(App):
             id="cmd",
         )
         yield Static("", id="ticker_header")
+        yield Static("", id="world_panel")
         # One persistent image widget: reusing it (setting .image) instead
         # of remove+remount keeps the message pump idle-able. Removing and
         # remounting a HalfcellImage left the pilot's idle-wait timing out.
@@ -2998,7 +4226,6 @@ class TerminalApp(App):
         self.set_interval(60, self._refresh_world)
         self._header_timer = self.set_interval(5, self._tick_header)
         self._log(HELP_TEXT)
-        self._log("Loading WORLD panel (60s refresh)...")
         self._refresh_world()
 
     # -- pinned active-ticker header ----------------------------------
@@ -3014,31 +4241,43 @@ class TerminalApp(App):
         self.header_ticker = ticker
         self.header_quote = None
         self.header_stale = False
+        self.header_last_ok = None
+        self.header_attempted = False
         self.query_one("#ticker_header").styles.display = "block"
         self._render_header()
-        self.run_worker(self._load_header_quote, exclusive=True)
+        if not self._header_inflight:
+            self.run_worker(self._load_header_quote, exclusive=False)
 
     def _tick_header(self):
-        if self.header_ticker is None:
+        if self.header_ticker is None or self._header_inflight:
             return
-        self.run_worker(self._load_header_quote, exclusive=True)
+        self.run_worker(self._load_header_quote, exclusive=False)
 
     async def _load_header_quote(self):
+        if self._header_inflight:
+            return
         ticker = self.header_ticker
         if not ticker:
             return
+        self._header_inflight = True
         try:
-            price, prev, chg, _src = await asyncio.to_thread(_quote, ticker)
-        except Exception:
-            price, prev, chg = None, None, None
-        if price is not None and prev is not None and chg is not None:
-            self.header_quote = (price, prev, chg)
-            self.header_stale = False
-        else:
-            # Keep the last good price on screen; mark it stale. Never
-            # blank the header or invent a price on a failed fetch.
-            self.header_stale = True
-        self._render_header()
+            try:
+                price, prev, chg, _src = await asyncio.to_thread(_quote, ticker)
+            except Exception:
+                price, prev, chg = None, None, None
+            if ticker != self.header_ticker:
+                return  # switched mid-fetch; never show A's price under B
+            self.header_attempted = True
+            if price is not None:
+                # Single-bar tickers show price with chg n/a.
+                self.header_quote = (price, prev, chg)
+                self.header_stale = False
+                self.header_last_ok = time.monotonic()
+            else:
+                self.header_stale = True
+            self._render_header()
+        finally:
+            self._header_inflight = False
 
     def _render_header(self):
         if self.header_ticker is None:
@@ -3048,16 +4287,31 @@ class TerminalApp(App):
         if self.header_quote is not None:
             price, prev, chg = self.header_quote
             t.append(f"{price:,.2f}", style=YELLOW)
-            t.append(f"  {price - prev:+,.2f} ({chg:+.2f}%)", style=_chg_style(chg))
+            if prev is not None and chg is not None:
+                t.append(f"  {price - prev:+,.2f} ({chg:+.2f}%)", style=_chg_style(chg))
+            else:
+                t.append("  chg n/a", style=MUTED)
             if self.header_stale:
-                t.append("  [stale]", style=MUTED)
+                age = (
+                    f" {int(time.monotonic() - self.header_last_ok)}s"
+                    if self.header_last_ok
+                    else ""
+                )
+                t.append(f"  [stale{age}]", style=MUTED)
+        elif self.header_attempted:
+            t.append("unavailable (retrying every 5s)", style=MUTED)
         else:
             t.append("loading...", style=MUTED)
         self.query_one("#ticker_header").update(t)
 
     # -- helpers ------------------------------------------------------
     def _log(self, text):
-        """Write a line to the log. Accepts str (white) or rich Text."""
+        """Write a line to the log. Output from a superseded command
+        (generation token) is dropped, so a slow earlier command can
+        never overwrite a newer command's screen."""
+        gen = _CMD_GEN.get()
+        if gen is not None and gen != self._cmd_gen:
+            return
         body = self.query_one("#body")
         if isinstance(text, Text):
             body.write(text)
@@ -3078,12 +4332,27 @@ class TerminalApp(App):
         self.query_one("#status").update(st)
 
     def _refresh_world(self):
-        self.run_worker(self._load_world, exclusive=True)
+        if self._world_inflight:
+            return
+        self.run_worker(self._load_world, exclusive=False)
 
     async def _load_world(self):
-        rows = await asyncio.to_thread(fetch_world)
-        self.world_rows = rows
-        self._render_world()
+        if self._world_inflight:
+            return
+        self._world_inflight = True
+        try:
+            rows = await asyncio.to_thread(fetch_world)
+            self.world_rows = rows
+            # Interval refresh updates the dedicated panel in place;
+            # it never appends to the log.
+            if self.query_one("#world_panel").styles.display == "block":
+                self._render_world()
+        except Exception as e:
+            self.query_one("#world_panel").update(
+                Text(f"WORLD unavailable ({type(e).__name__})", style=RED)
+            )
+        finally:
+            self._world_inflight = False
 
     def _render_world(self):
         t = Text()
@@ -3095,12 +4364,14 @@ class TerminalApp(App):
             t.append(f"{_money(r['price']):>14}", style=WHITE)
             t.append(f"{_pct(r['chg_pct']):>9}", style=_chg_style(r["chg_pct"]))
             t.append(f"  {r['source']}\n", style=MUTED)
-        self._log(t)
+        self.query_one("#world_panel").update(t)
 
     def _show_chart(self, png_path: Path):
         """Display a rendered chart PNG in the TUI (half-cell image).
-        Reuses the one persistent widget; falls back to printing the path
-        if textual-image is unavailable."""
+        Superseded commands never show their chart."""
+        gen = _CMD_GEN.get()
+        if gen is not None and gen != self._cmd_gen:
+            return False
         wrap = self.query_one("#chart_wrap")
         if HalfcellImage is not None:
             try:
@@ -3116,6 +4387,14 @@ class TerminalApp(App):
 
     def _hide_chart(self):
         self.query_one("#chart_wrap").styles.display = "none"
+        if HalfcellImage is not None:
+            try:
+                self.query_one("#chart_img").image = None
+            except Exception:
+                pass
+
+    def _hide_world(self):
+        self.query_one("#world_panel").styles.display = "none"
 
     # -- commands -----------------------------------------------------
     async def on_input_submitted(self, event):
@@ -3130,78 +4409,110 @@ class TerminalApp(App):
         parts = cmd.upper().split()
         if not parts:
             return
-        if parts[0] in ("Q", "QUIT", "EXIT"):
-            self.exit()
-            return
-        if parts[0] == "HELP":
-            self._log(HELP_TEXT)
-            return
-        if parts[0] in ("WEI", "WORLD"):
-            self._hide_chart()
-            self._render_world()
-            return
-        if parts[0] == "ECO":
-            self._hide_chart()
-            src, lines = await asyncio.to_thread(fetch_eco)
-            self._log(f"ECO -- economic calendar  [{src}]\n" + "\n".join(lines))
-            return
-        if parts[0] == "BT":
-            self._hide_chart()
-            await self._cmd_backtest(parts[1:])
-            return
-        if parts[0] == "ANR":
-            self._hide_chart()
-            await self._cmd_anr(self.ticker)
-            return
-        if parts[0] == "HCP":
-            self._hide_chart()
-            await self._cmd_hcp(self.ticker)
-            return
-        # <TICKER> <FUNCTION>
-        ticker = parts[0]
-        fn = parts[1] if len(parts) > 1 else "GP"
-        self.ticker = ticker
-        self._set_header_ticker(ticker)
-        if fn == "GP":
-            await self._cmd_chart(ticker)
-        elif fn == "GF":
-            await self._cmd_fundamentals(ticker)
-        elif fn == "KPI":
-            await self._cmd_kpi(ticker)
-        elif fn in ("FC", "FISCAL"):
-            await self._cmd_fiscal(ticker)
-        elif fn == "DES":
-            self._hide_chart()
-            await self._cmd_des(ticker)
-        elif fn == "FA":
-            self._hide_chart()
-            await self._cmd_fa(ticker)
-        elif fn == "CN":
-            self._hide_chart()
-            await self._cmd_news(ticker)
-        elif fn == "ANR":
-            self._hide_chart()
-            await self._cmd_anr(ticker)
-        elif fn == "HCP":
-            self._hide_chart()
-            await self._cmd_hcp(ticker)
-        else:
-            self._log(f"Unknown function '{fn}' for {ticker}. Type HELP.")
+        self._cmd_gen += 1
+        gen = self._cmd_gen
+        token = _CMD_GEN.set(gen)
+        try:
+            if parts[0] in ("Q", "QUIT", "EXIT"):
+                self.exit()
+                return
+            if parts[0] == "HELP":
+                self._hide_chart()
+                self._hide_world()
+                self._log(HELP_TEXT)
+                return
+            if parts[0] in ("WEI", "WORLD"):
+                self._hide_chart()
+                self.query_one("#world_panel").styles.display = "block"
+                if self.world_rows:
+                    self._render_world()
+                else:
+                    self.query_one("#world_panel").update(Text("WORLD loading...", style=MUTED))
+                self._refresh_world()
+                return
+            if parts[0] == "ECO":
+                self._hide_chart()
+                self._hide_world()
+                src, lines = await asyncio.to_thread(fetch_eco)
+                self._log(f"ECO -- economic calendar  [{src}]\n" + "\n".join(lines))
+                return
+            if parts[0] == "BT":
+                self._hide_chart()
+                self._hide_world()
+                await self._cmd_backtest(parts[1:])
+                return
+            if parts[0] in ("ANR", "HCP"):
+                # Bare function: current ticker, header set to match.
+                self._hide_chart()
+                self._hide_world()
+                self._set_header_ticker(self.ticker)
+                if parts[0] == "ANR":
+                    await self._cmd_anr(self.ticker)
+                else:
+                    await self._cmd_hcp(self.ticker)
+                return
+            # <TICKER> <FUNCTION>: validate ticker and function
+            # BEFORE mutating header/ticker state.
+            ticker = parts[0]
+            fn = parts[1] if len(parts) > 1 else "GP"
+            known = ("GP", "GF", "KPI", "FC", "FISCAL", "DES", "FA", "CN", "ANR", "HCP")
+            if not _valid_ticker(ticker):
+                self._log(f"Invalid ticker {ticker!r}. Type HELP.")
+                return
+            if fn not in known:
+                self._log(f"Unknown function '{fn}' for {ticker}. Type HELP.")
+                return
+            self._hide_world()
+            if fn in ("GP", "GF", "KPI", "FC", "FISCAL"):
+                self._hide_chart()  # never leave the prior chart up
+            else:
+                self._hide_chart()
+            self.ticker = ticker
+            self._set_header_ticker(ticker)
+            if fn == "GP":
+                await self._cmd_chart(ticker)
+            elif fn == "GF":
+                await self._cmd_fundamentals(ticker)
+            elif fn == "KPI":
+                await self._cmd_kpi(ticker)
+            elif fn in ("FC", "FISCAL"):
+                await self._cmd_fiscal(ticker)
+            elif fn == "DES":
+                await self._cmd_des(ticker)
+            elif fn == "FA":
+                await self._cmd_fa(ticker)
+            elif fn == "CN":
+                await self._cmd_news(ticker)
+            elif fn == "ANR":
+                await self._cmd_anr(ticker)
+            elif fn == "HCP":
+                await self._cmd_hcp(ticker)
+        except Exception as e:
+            self._log(f"Command failed ({type(e).__name__}: {e}). Type HELP.")
+        finally:
+            _CMD_GEN.reset(token)
 
     async def _cmd_chart(self, ticker: str):
-        df = await asyncio.to_thread(_yf_history, ticker, "1y", "1d")
+        # 5y so weekly MACD / 52w high have real history; the candle
+        # chart itself still shows the last 60 sessions.
+        df, quote = await asyncio.gather(
+            asyncio.to_thread(_yf_history, ticker, "5y", "1d"),
+            asyncio.to_thread(_quote, ticker),
+        )
         if df.empty:
+            self._hide_chart()
             self._log(f"GP {ticker}: no price data. Source: {df.attrs.get('source', 'unknown')}")
             return
         close = df["Close"].dropna()
-        price, prev, chg, src = _quote(ticker)
+        price, prev, chg, src = quote
         tech = compute_technicals(df)
-        png = SCREENSHOTS_DIR / f"{ticker.lower()}-gp.png"
+        png = _unique_png(ticker, "gp")
         try:
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(render_gp_chart, ticker, df, png)
             chart_ok = True
         except Exception as e:
+            self._hide_chart()
             self._log(f"GP {ticker}: chart render failed ({e}); no ASCII fallback is used.")
             chart_ok = False
         head = Text()
@@ -3210,7 +4521,9 @@ class TerminalApp(App):
         head.append(f"{close.iloc[-1]:,.2f}", style=YELLOW)
         head.append(f"  chg {_pct(chg)}", style=_chg_style(chg))
         head.append(
-            f"  [{src}]  {close.index[0].date()} to {close.index[-1].date()}\n", style=MUTED
+            f"  [{src}]  chart {close.index[-60].date() if len(close) >= 60 else close.index[0].date()}"
+            f" to {close.index[-1].date()} (technicals on {len(close)} bars)\n",
+            style=MUTED,
         )
         self._log(head)
         if chart_ok:
@@ -3224,20 +4537,22 @@ class TerminalApp(App):
     async def _cmd_fundamentals(self, ticker: str):
         data = await asyncio.to_thread(fetch_financials, ticker)
         info = await asyncio.to_thread(fetch_description, ticker)
-        png = SCREENSHOTS_DIR / f"{ticker.lower()}-gf.png"
+        png = _unique_png(ticker, "gf")
         try:
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
             _, table = await asyncio.to_thread(render_gf_chart, ticker, data, png)
             chart_ok = True
         except Exception as e:
+            self._hide_chart()
             self._log(f"GF {ticker}: chart render failed ({e}); no ASCII fallback is used.")
             chart_ok = False
             table = []
         # yfinance financials carry no EPS series for this ticker, so the
         # chart has none; trailing EPS (a single current value) is shown
         # as a point-in-time figure instead, labelled as such.
-        if info.get("trailingEps") is not None:
-            table.append(f"  Trailing EPS {info['trailingEps']:.2f} (current, yfinance info)")
+        trailing_eps = _fnum(info.get("trailingEps"))
+        if trailing_eps is not None:
+            table.append(f"  Trailing EPS {trailing_eps:.2f} (current, yfinance info)")
         if chart_ok:
             head = Text()
             head.append(f"GF {ticker}", style=f"bold {YELLOW}")
@@ -3252,14 +4567,16 @@ class TerminalApp(App):
         data = await asyncio.to_thread(fetch_kpi, ticker)
         series = data.get("series", [])
         if not series:
+            self._hide_chart()
             self._log(f"KPI {ticker}: no company metrics returned.")
             return
-        png = SCREENSHOTS_DIR / f"{ticker.lower()}-kpi.png"
+        png = _unique_png(ticker, "kpi")
         try:
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(render_kpi_chart, ticker, series, png)
             chart_ok = True
         except Exception as e:
+            self._hide_chart()
             self._log(f"KPI {ticker}: chart render failed ({e}); no ASCII fallback is used.")
             chart_ok = False
         head = Text()
@@ -3279,11 +4596,16 @@ class TerminalApp(App):
             pts = [(_dt.date.fromisoformat(e), v) for e, v in s["points"]]
             yoy = _kpi_yoy(pts, s["period"])
             yoy_s = f"{yoy:+.1f}% YoY" if yoy is not None else "YoY n/a"
+            derived_s = (
+                ", latest derived Q4" if str(pts[-1][0]) in (s.get("derived_points") or []) else ""
+            )
             lines.append(
                 f"  {s['label']:<42}{_fmt_kpi_value(pts[-1][1], s['fmt']):>12}"
-                f"  ({yoy_s}, {s['period']}, {pts[-1][0]})  [{s['source']}]"
+                f"  ({yoy_s}, {s['period']}, {pts[-1][0]}{derived_s})  [{s['source']}]"
             )
         self._log_lines(lines)
+        if data.get("partial"):
+            self._log("  Note: KPI fetch was partial; result cached only briefly.")
         omitted = data.get("omitted", [])
         if omitted:
             self._log_lines(
@@ -3294,12 +4616,13 @@ class TerminalApp(App):
     async def _cmd_fiscal(self, ticker: str):
         self._log(f"FC {ticker} -- Fiscal.ai-style charts (yfinance + SEC EDGAR XBRL)...")
         data = await asyncio.to_thread(fetch_fiscal, ticker)
-        png = SCREENSHOTS_DIR / f"{ticker.lower()}-fc.png"
+        png = _unique_png(ticker, "fc")
         try:
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
             _, lines = await asyncio.to_thread(render_fiscal_chart, ticker, data, png)
             chart_ok = True
         except Exception as e:
+            self._hide_chart()
             self._log(f"FC {ticker}: chart render failed ({e}); no ASCII fallback is used.")
             chart_ok = False
             lines = []
@@ -3313,14 +4636,16 @@ class TerminalApp(App):
             self._log_lines([f"FC {ticker} -- latest values"] + lines)
 
     async def _cmd_des(self, ticker: str):
-        info = await asyncio.to_thread(fetch_description, ticker)
-        si = await asyncio.to_thread(fetch_short_interest, ticker)
-        sv = await asyncio.to_thread(fetch_short_volume, ticker)
-        fye = await asyncio.to_thread(_fiscal_year_end, ticker)
-        if not info:
-            self._log(f"DES {ticker}: no company data returned (yfinance info empty).")
-            return
-        price, prev, chg, _ = _quote(ticker)
+        # Independent fetches concurrently; short blocks render even
+        # when yfinance info is empty.
+        info, si, sv, fye, quote = await asyncio.gather(
+            asyncio.to_thread(fetch_description, ticker),
+            asyncio.to_thread(fetch_short_interest, ticker),
+            asyncio.to_thread(fetch_short_volume, ticker),
+            asyncio.to_thread(_fiscal_year_end, ticker),
+            asyncio.to_thread(_quote, ticker),
+        )
+        price, prev, chg, _ = quote
         t = Text()
         # --- security header (same as CN) ---
         name = info.get("longName") or info.get("shortName") or ticker
@@ -3354,7 +4679,7 @@ class TerminalApp(App):
             t.append(f"{value}\n", style=WHITE)
 
         def _num_field(key, fmt="{:,.0f}"):
-            v = info.get(key)
+            v = _fnum(info.get(key))
             return fmt.format(v) if v is not None else "n/a"
 
         # --- company information ---
@@ -3381,13 +4706,13 @@ class TerminalApp(App):
             "52-week high / low",
             f"{_money(info.get('fiftyTwoWeekHigh'))} / {_money(info.get('fiftyTwoWeekLow'))}",
         )
-        beta = info.get("beta")
+        beta = _fnum(info.get("beta"))
         _line("Beta", f"{beta:.2f}" if beta is not None else "n/a")
-        dy = info.get("dividendYield")
+        dy = _fnum(info.get("dividendYield"))
         _line("Dividend yield", f"{dy * 100:.2f}%" if dy is not None else "n/a")
-        tpe = info.get("trailingPE")
+        tpe = _fnum(info.get("trailingPE"))
         _line("Trailing P/E", f"{tpe:.2f}" if tpe is not None else "n/a")
-        fpe = info.get("forwardPE")
+        fpe = _fnum(info.get("forwardPE"))
         _line("Forward P/E", f"{fpe:.2f}" if fpe is not None else "n/a")
         _line("Average volume", _fmt_num(info.get("averageVolume")))
         # --- short interest (Nasdaq, twice-monthly settlements, ~2w lag) ---
@@ -3396,11 +4721,17 @@ class TerminalApp(App):
             latest, prior = si["latest"], si["prior"]
             interest = latest["interest"]
             _line("Shares short", f"{interest:,}")
-            float_sh = info.get("floatShares")
+            float_sh = _fnum(info.get("floatShares"))
+            spf = _fnum(info.get("shortPercentOfFloat"))
             if float_sh:
-                _line("% of float", f"{interest / float_sh * 100:.2f}%")
-            elif info.get("shortPercentOfFloat") is not None:
-                _line("% of float", f"{info['shortPercentOfFloat']:.2f}%  (yfinance)")
+                _line(
+                    "% of float",
+                    f"{interest / float_sh * 100:.2f}%  (settlement-date interest / "
+                    "current yfinance floatShares, mixed dates)",
+                )
+            elif spf is not None:
+                spf_pct = spf * 100 if spf <= 1 else spf
+                _line("% of float", f"{spf_pct:.2f}%  (yfinance, date unknown)")
             if latest["days_to_cover"] is not None:
                 _line("Days to cover", f"{latest['days_to_cover']:.1f}")
             if latest["avg_daily_volume"] is not None:
@@ -3416,16 +4747,20 @@ class TerminalApp(App):
                 "lags ~2 weeks, not live]\n",
                 style=MUTED,
             )
-        elif info.get("sharesShort") is not None:
+        elif _fnum(info.get("sharesShort")) is not None:
             # Fallback only: yfinance exposes no settlement date.
-            _line("Shares short", f"{int(info['sharesShort']):,}  (yfinance)")
-            if info.get("shortPercentOfFloat") is not None:
-                _line("% of float", f"{info['shortPercentOfFloat']:.2f}%  (yfinance)")
-            if info.get("shortRatio") is not None:
-                _line("Days to cover", f"{info['shortRatio']:.2f}  (yfinance)")
-            if info.get("sharesShortPriorMonth") is not None:
-                prior = int(info["sharesShortPriorMonth"])
-                chg_pct = (int(info["sharesShort"]) / prior - 1) * 100 if prior else 0
+            shares_short = int(_fnum(info["sharesShort"]))
+            _line("Shares short", f"{shares_short:,}  (yfinance)")
+            spf = _fnum(info.get("shortPercentOfFloat"))
+            if spf is not None:
+                _line("% of float", f"{(spf * 100 if spf <= 1 else spf):.2f}%  (yfinance)")
+            sr = _fnum(info.get("shortRatio"))
+            if sr is not None:
+                _line("Days to cover", f"{sr:.2f}  (yfinance)")
+            prior_v = _fnum(info.get("sharesShortPriorMonth"))
+            if prior_v:
+                prior = int(prior_v)
+                chg_pct = (shares_short / prior - 1) * 100
                 _line("Prior month", f"{prior:,}  ({chg_pct:+.1f}%)")
             t.append("  [yfinance fallback — settlement date unknown]\n", style=MUTED)
         else:
@@ -3435,11 +4770,13 @@ class TerminalApp(App):
         # --- short volume (FINRA daily file, 1-day lag flow data) ---
         t.append("\nSHORT VOLUME (DAILY)\n", style=f"bold {YELLOW}")
         if sv is not None:
-            pct = sv["short_volume"] / sv["total_volume"] * 100 if sv["total_volume"] else 0
             _line("Short volume", f"{sv['short_volume']:,.0f}")
             _line("Short exempt volume", f"{sv['short_exempt_volume']:,.0f}")
             _line("Total volume", f"{sv['total_volume']:,.0f}")
-            _line("Short % of volume", f"{pct:.1f}%")
+            pct = sv.get("short_pct")
+            _line(
+                "Short % of volume", f"{pct:.1f}%" if pct is not None else "n/a (zero total volume)"
+            )
             t.append(
                 f"  [FINRA daily short sale file, {sv['file_date']} — 1-day-lag flow data "
                 "(shares shorted that day), not the outstanding short position]\n",
@@ -3447,7 +4784,7 @@ class TerminalApp(App):
             )
         else:
             t.append(
-                "  Daily short volume unavailable (FINRA file not found for the last 5 days).\n",
+                "  Daily short volume unavailable (FINRA file not found in the last 10 days).\n",
                 style=MUTED,
             )
         self._log(t)
@@ -3486,9 +4823,12 @@ class TerminalApp(App):
         self._log("\n".join(lines))
 
     async def _cmd_news(self, ticker: str):
-        items, src = await asyncio.to_thread(fetch_news, ticker)
-        info = await asyncio.to_thread(fetch_description, ticker)
-        price, prev, chg, _ = _quote(ticker)
+        (items, src), info, quote = await asyncio.gather(
+            asyncio.to_thread(fetch_news, ticker),
+            asyncio.to_thread(fetch_description, ticker),
+            asyncio.to_thread(_quote, ticker),
+        )
+        price, prev, chg, _ = quote
         # --- security header (Bloomberg CN top line) ---
         head = Text()
         name = info.get("longName") or info.get("shortName") or ticker
@@ -3548,10 +4888,14 @@ class TerminalApp(App):
         for i, it in enumerate(items, start):
             code = _provider_code(it.get("publisher") or "")
             pub = it.get("pub")
-            when = pub.strftime("%H:%M") if pub is not None else "--:--"
+            if pub is None:
+                when = "--:--"
+            elif it.get("date_only"):
+                when = pub.strftime("%Y-%m-%d")  # filing date, no invented time
+            else:
+                when = pub.strftime("%H:%M")
             tag = "[Filing] " if it.get("kind") == "filing" else ""
             prefix = f"{i}) "
-            # right column: source code + time, 10 chars wide
             right = f"{code} {when}"
             avail = width - len(prefix) - len(right) - 1
             headline = tag + it["title"]
@@ -3591,9 +4935,10 @@ class TerminalApp(App):
         t = Text()
         t.append(f"ANR {ticker}", style=f"bold {YELLOW}")
         t.append("  --  analyst recommendations & ratings\n", style=WHITE)
-        mean = info.get("recommendationMean")
+        mean = _fnum(info.get("recommendationMean"))
         key = info.get("recommendationKey")
-        n_an = info.get("numberOfAnalystOpinions")
+        n_an = _fnum(info.get("numberOfAnalystOpinions"))
+        n_an = int(n_an) if n_an is not None else None
         if mean is not None:
             t.append(
                 f"  Mean recommendation: {mean:.2f} ({key or 'n/a'})"
@@ -3609,14 +4954,19 @@ class TerminalApp(App):
             f"  {'Period':<8}{'StrongBuy':>10}{'Buy':>6}{'Hold':>6}{'Sell':>6}{'StrongSell':>11}\n",
             style=WHITE,
         )
+
+        def _count(row, key):
+            v = _fnum(row.get(key))
+            return f"{int(v)}" if v is not None else "n/a"  # missing is n/a, never 0
+
         for _, row in rec.tail(4).iterrows():
             t.append(
                 f"  {str(row.get('period', '')):<8}"
-                f"{int(row.get('strongBuy', 0)):>10}"
-                f"{int(row.get('buy', 0)):>6}"
-                f"{int(row.get('hold', 0)):>6}"
-                f"{int(row.get('sell', 0)):>6}"
-                f"{int(row.get('strongSell', 0)):>11}\n",
+                f"{_count(row, 'strongBuy'):>10}"
+                f"{_count(row, 'buy'):>6}"
+                f"{_count(row, 'hold'):>6}"
+                f"{_count(row, 'sell'):>6}"
+                f"{_count(row, 'strongSell'):>11}\n",
                 style=WHITE,
             )
         self._log(t)
@@ -3633,32 +4983,45 @@ class TerminalApp(App):
         t.append(f"  {'Date':<12}{'Close':>10}{'Chg':>9}{'Chg %':>9}\n", style=WHITE)
         prev = None
         for date, price in close.tail(11).items():
-            if prev is None:
-                prev = float(price)
+            price = _fnum(price)
+            if price is None:
                 continue
-            chg = float(price) - prev
-            pct = chg / prev * 100
+            if prev is None:
+                prev = price
+                continue
+            chg = price - prev
+            pct = chg / prev * 100 if prev else None
             t.append(f"  {str(date.date()):<12}", style=WHITE)
-            t.append(f"{float(price):>10,.2f}", style=WHITE)
+            t.append(f"{price:>10,.2f}", style=WHITE)
             t.append(f"{chg:>+10,.2f}", style=_chg_style(chg))
-            t.append(f"{pct:>+9.2f}%\n", style=_chg_style(pct))
-            prev = float(price)
+            t.append(
+                f"{pct:>+9.2f}%\n" if pct is not None else "      n/a\n", style=_chg_style(pct)
+            )
+            prev = price
         self._log(t)
 
     async def _cmd_backtest(self, args: list[str]):
-        # BT NVDA SMA 50 200
-        ticker, fast, slow = DEFAULT_TICKER, 50, 200
-        if args:
-            ticker = args[0]
-        if len(args) >= 3 and args[1] == "SMA":
-            try:
-                fast, slow = int(args[2]), int(args[3])
-            except Exception:
-                self._log("BT usage: BT <TICKER> SMA <fast> <slow>   e.g. BT NVDA SMA 50 200")
-                return
+        # Exact shape only: BT <TICKER> SMA <fast> <slow>
+        usage = "BT usage: BT <TICKER> SMA <fast> <slow>   e.g. BT NVDA SMA 50 200"
+        if len(args) != 4 or args[1] != "SMA":
+            self._log(usage)
+            return
+        ticker = args[0]
+        if not _valid_ticker(ticker):
+            self._log(f"BT: invalid ticker {ticker!r}. {usage}")
+            return
+        try:
+            fast, slow = int(args[2]), int(args[3])
+        except ValueError:
+            self._log(usage)
+            return
+        if not (1 <= fast < slow):
+            self._log(f"BT: need 1 <= fast < slow (got {fast}/{slow}). {usage}")
+            return
         self._log(
-            f"BT {ticker} SMA {fast} {slow} -- running (10y, 0.1% fee+slippage, "
-            "next-bar fills, last 30% OOS)..."
+            f"BT {ticker} SMA {fast} {slow} -- running (requested 10y, "
+            "0.2%/side costs, signal close t filled at open t+1, "
+            "last 30% of evaluated period OOS)..."
         )
         res = await asyncio.to_thread(backtest_sma, ticker, fast, slow)
         if "error" in res:
@@ -3666,19 +5029,27 @@ class TerminalApp(App):
             return
 
         def fmt(m):
+            def pct(v):
+                return f"{v:+.2%}" if _fnum(v) is not None else "n/a"
+
+            sharpe = f"{m['sharpe']:.2f}" if _fnum(m["sharpe"]) is not None else "n/a"
             return (
-                f"CAGR {m['cagr']:+.2%}  MDD {m['mdd']:.2%}  "
-                f"Sharpe {m['sharpe']:.2f}  TotRet {m['total_return']:+.2%}"
+                f"CAGR {pct(m['cagr'])}  MDD {pct(m['mdd'])}  "
+                f"Sharpe {sharpe}  TotRet {pct(m['total_return'])}"
             )
 
         lines = [
             f"BT {ticker} SMA {fast}/{slow}  {res['start']} to {res['end']}  "
-            f"({res['bars']} bars, {res['n_trades']} trades, split {res['split_date']}, "
-            f"source: {res['source']}, vectorbt available: {res['vectorbt_available']})",
-            "IN-SAMPLE (first 70%):",
+            f"({res['actual_years']:.1f}y actual span, {res['bars']} evaluated bars "
+            f"after {res['warmup_bars']}-bar warmup, {res['n_trades']} trades "
+            f"[{res['trades_definition']}], OOS from {res['split_date']} "
+            f"(base {res['oos_base_date']}), source: {res['source']})",
+            f"  Fill: {res['fill']}; returns: {res['price_series']}; "
+            f"cost {res['cost_per_side']:.2%}/side both strategies, forced final close",
+            "IN-SAMPLE (first 70% of evaluated period):",
             f"  Rule:     {fmt(res['in_sample']['rule'])}",
             f"  Buy&Hold: {fmt(res['in_sample']['buy_hold'])}",
-            "OUT-OF-SAMPLE (last 30%):",
+            "OUT-OF-SAMPLE (last 30%, boundary return+cost included):",
             f"  Rule:     {fmt(res['out_of_sample']['rule'])}",
             f"  Buy&Hold: {fmt(res['out_of_sample']['buy_hold'])}",
         ]
@@ -3686,11 +5057,15 @@ class TerminalApp(App):
 
 
 def market_status(now: _dt.datetime | None = None) -> str:
-    """US market open? NYSE 9:30-16:00 Mon-Fri US/Eastern, holiday-agnostic."""
-    now = now or _dt.datetime.now(ZoneInfo("America/New_York"))
-    open_ = _dt.time(9, 30)
-    close = _dt.time(16, 0)
-    if now.weekday() < 5 and open_ <= now.time() < close:
+    """US market open? NYSE 9:30-16:00 Mon-Fri US/Eastern,
+    holiday-agnostic (early-close days still show OPEN). A tz-aware
+    `now` in any zone is converted to ET; a naive `now` is read as
+    ET wall time."""
+    et = ZoneInfo("America/New_York")
+    now = now or _dt.datetime.now(et)
+    if now.tzinfo is not None:
+        now = now.astimezone(et)
+    if now.weekday() < 5 and _dt.time(9, 30) <= now.time() < _dt.time(16, 0):
         return "US MARKET OPEN"
     return "US MARKET CLOSED"
 
