@@ -4,6 +4,221 @@ Build date: Dec 10, 2026 (VM time ~04:00–04:20 UTC; Dec 9, 23:00–23:20 EST).
 Rebuild date: Dec 10, 2026, ~19:30–20:00 UTC (14:30–15:00 EST).
 v0.3.0 date: Dec 10, 2026, ~20:00–20:45 UTC (15:00–15:45 EST).
 All prices below are live fetches from that run, not hardcoded values.
+v0.4.0 date: Dec 11, 2026 (audit fixes; offline verification only in
+that phase — see the v0.4.0 entry).
+
+## Live pilot 97/102 and regression fixes (Dec 11, 2026)
+
+The first full live pilot of v0.4.0 scored **97/102**. Failures and
+observed issues, with fixes applied afterwards (not pushed):
+
+1. **UBER KPI omitted Gross bookings / Trips / MAPC / take rate**
+   ("MD&A table parse found no data"). Root cause: the structural
+   parser expanded colspan and required each data row's width to
+   equal the header row's. In Uber's actual 10-Q table (quarter
+   ended 2026-09-30, filed 2026-11-04) the unit caption
+   "(In millions, except percentages and per share amounts)" sits
+   in the header row and values sit at the end of spanned column
+   groups, so expanded widths are ragged (header 16 cells, MAPC
+   row 9, Gross Bookings row 16 with '$' cells) and every row was
+   rejected. Fix: rows are read without colspan expansion, the
+   first two numerics after the label are prior/current period,
+   and the third numeric (stated % change) must agree with the
+   computed change within rounding or the row is rejected. Unit
+   verification searches the whole table first, then the caption
+   text since the previous table (never borrowing a unit across a
+   table boundary); no stated unit still rejects the table.
+2. **COF FC crashed** ("too many values to unpack (expected 2)").
+   The bank ROE loop unpacked `_fc_ttm` triples as pairs. Fixed.
+3. **BT "metrics never nan" false-failed** though every printed
+   metric was numeric: the check substring-searched the segment
+   for "nan", which matches "yfi**nan**ce" in the BT header. The
+   check now parses the four metric lines (numbers or n/a) via
+   `bt_metrics_ok` in `pilot_test.py`.
+4. **NVDA FC P/S, P/B, EV/EBITDA omitted as "history too thin"**
+   (P/E had 1 monthly point, P/S 1, P/B 4, EV/EBITDA 0). Root
+   cause: `_fc_rows` kept the *latest* filed row per period, and
+   a quarter reappears as a comparative ~12 months later, so with
+   by-filing-date alignment plus the ~200-day staleness limit a
+   point only became usable after it was already stale. Fix:
+   keep the *earliest* filed value per (start, end) (point-in-
+   time; equal-filed conflicts omitted). Also: NVDA's current
+   marketable-securities tag changed to `DebtSecuritiesCurrent`
+   from the quarter ended 2026-01-25 (added to the
+   st-investments candidates, older history spliced), split
+   adjustment now uses the filing date as its boundary (a
+   pre-split quarter reported as a post-split comparative was
+   adjusted twice; EPS is adjusted too), and share counts tagged
+   in thousands in early filings (NVDA 2009-2011) are rescaled
+   with a labelled note instead of producing the observed
+   "+105467.0% vs 2010" subtitle. The shares change note now
+   measures against the point ~10 years before the latest and is
+   omitted when the base is implausible (>500%).
+5. **NVDA KPI Gaming / Professional Visualization / Automotive
+   frozen at 2026-01-25** while Data Center was current
+   (2026-10-25). NVDA changed its revenue-by-market-platform
+   presentation in FY27 Q1 (period ended 2026-04-26), recasting
+   comparatives; the old members no longer appear in current
+   filings. KPI map now uses the exact current members
+   (`DataCenterMember`, `HyperscaleMember`,
+   `AICloudsIndustrialEnterpriseMember`, `EdgeComputingMember`);
+   member specs accept a list of exact alternatives (still no
+   substring matching). Cache schema bumped to v3 so stale
+   KPI/FC caches are not served.
+
+Targeted live verification after the fixes (direct function
+calls, not a full pilot re-run; Dec 11, 2026):
+
+- `fetch_kpi('UBER')`: no omissions. Gross bookings $59.82B,
+  Trips 4.061B, MAPC 215M, insurance reserves $13.71B, take rate
+  24.7%, all latest 2026-09-30. Parser checked against all 12
+  most recent UBER filings (10-Q/10-K): quarterly GB back to
+  2022-03-31, annual Trips 2022-2025.
+- `fetch_kpi('NVDA')`: no omissions. Data Center $107.61B,
+  Hyperscale $60.14B, AI Clouds/Industrial/Enterprise $47.47B,
+  Edge Computing $8.23B, all latest 2026-10-25.
+- `fetch_fiscal('COF')` + render: renders; ROE (TTM) 9.9%,
+  book $179.91 / tangible $102.06 per share, P/E 9.5x,
+  P/S 1.6x, P/B 0.9x.
+- `fetch_fiscal('NVDA')` + render: valuation monthly points
+  P/E 121 (13.4x), P/S 87 (8.4x), P/B 121 (11.4x),
+  EV/EBITDA 50 (12.4x); diluted shares 24.19B (-7.4% vs 2016);
+  6 thousands-tagged share points rescaled, none removed.
+- Fresh renders copied to `screenshots/nvda-fc.png`,
+  `screenshots/cof-fc.png`, `screenshots/uber-kpi.png`,
+  `screenshots/nvda-kpi.png` plus unique-named copies; PNGs
+  opened and checked visually.
+- Offline: `python pilot_test.py --offline` **50 tests, OK**
+  (12 new: Uber MD&A ragged rows / % -change rejection / unit
+  caption, member alternatives, earliest-filed dedupe, share
+  unit normalization incl. cluster case, valuation history,
+  bank ROE render, BT nan-check false positive). `ruff check`
+  and `ruff format --check` clean on `main.py`, `pilot_test.py`,
+  `tests/`.
+- The full live pilot was **not** re-run after these fixes; the
+  pilot also gained checks for NVDA Edge Computing (and no stale
+  Gaming series) and NVDA FC P/S, P/B, EV/EBITDA presence.
+
+## v0.4.0 (Dec 11, 2026) — audit fixes
+
+A read-only audit of v0.3.0 (backtest, GP technicals, KPI/XBRL/FC
+pipeline, concurrency/Textual, input/security/privacy, data
+honesty, dependencies/CI, tests, plus a claims sweep) produced
+findings A1-A9, B1-B7, C-01..C-30, D1-D8, E1-E8, F1-F11, G1-G4,
+H1-H2, J1-J4. v0.4.0 addresses them in two phases: `main.py`
+semantics first, then tests/deps/CI/docs. **Git history was not
+examined by the audit** (the audited publish copy was not a git
+repository), so deleted-file and secret/personal-data-in-history
+questions remain unanswered, not cleared; the current tree contains
+no personal email and no real FRED key.
+
+Finding groups fixed:
+
+- **A (backtest):** true next-open fills (signal close t, fill open
+  t+1, overnight gap never earned; next-close fallback), Adj Close
+  total-return series with the series/fill model reported, costs
+  0.2%/side (0.4% round trip) charged to rule and buy & hold
+  including forced final liquidation, SMA warmup excluded from both
+  curves and the CAGR clock, OOS rebased on the pre-split bar so the
+  boundary return/cost counts, strict `BT` argument validation
+  (`1 <= fast < slow`, exact shape), actual span reported instead of
+  a "10y" label, NaN metrics rendered n/a, vectorbt claim and
+  dependency removed. Result fields added: `fill`, `price_series`,
+  `actual_years`, `n_entries`, `trades_definition`. **All backtest
+  numbers below (v0.3.0 and earlier) were computed under the old
+  semantics and are superseded.**
+- **B (technicals):** GP fetches 5y; weekly MACD from completed
+  Friday weeks only (in-progress week excluded/labelled, >=104
+  weekly bars required); 52-week high from intraday `High` over 252
+  bars, labelled by bar count when shorter; RSI 100/50 at the
+  no-loss/flat extremes instead of NaN; Bollinger population std
+  (ddof=0); all inputs sliced to the last valid-close date; cross
+  event inside a true 20-session window; trend/return lines from
+  available data; thresholds documented.
+- **C (KPI/XBRL/FC):** ticker whitelist before any path/URL;
+  exact unit + exact (dimension, member) matching including
+  typedMember; amendments (10-K/A etc.) included, newest filing
+  wins; Uber take rate quarterly-revenue only; Uber MD&A structural
+  row parsing with unit verification; FC expected-unit selection,
+  EPS/share counts never derived by differencing, valuation aligned
+  by filing date with ~200-day input staleness limit; continuation/
+  zero-dash/nested-markup/unsupported-format handling in the XBRL
+  parser; Q4 derivation requires shared fiscal start and accepts
+  labelled sign-flip Q4s; shared 80-100d quarter classifier;
+  company-facts dedupe by (start, end) with period label from actual
+  spacing; partial/empty results cached only ~5 minutes (negative
+  TTL) and labelled partial; atomic cache writes, schema v2,
+  ticker/timestamp/shape validation; share-class normalization and
+  no negative CIK caching; SEC throttling/backoff; invalid contexts
+  skipped, filings failures degrade to partial; period-end date
+  labels; YoY n/a on negative base; generic-fallback dedupe while
+  building rows.
+- **D (concurrency):** command generation token (a superseded
+  command cannot overwrite the screen), in-flight guards for the
+  5s header and 60s WORLD refresh, header ticker re-check after
+  fetch, synchronous `_quote` moved off the event loop, WORLD as a
+  dedicated panel updated in place, chart hidden at command start
+  and on failure, Agg backend set before pyplot, render lock with
+  figures always closed, per-session unique screenshot filenames,
+  command/world exceptions surfaced in the TUI.
+- **E (security/privacy):** ticker whitelist (path traversal), the
+  hard-coded personal contact email replaced by `SEC_CONTACT_EMAIL`
+  (placeholder `you@example.com`), FRED key quoted and redacted from
+  errors, URL segments quoted, `textual serve` documented as
+  never-expose and moved to an optional extra, bounded/status-
+  checked HTTP reads, `.gitignore` covers `screenshots/pilot-*.txt`
+  and `.env.*` (except `.env.example`).
+- **F (data honesty):** single-source WORLD crypto rows with ccxt
+  backoff; header `[stale <age>s]` / unavailable state; `_quote`
+  finite/non-zero guards; FINRA 10-day walk, malformed-row
+  continuation, zero-volume n/a; Nasdaq rows sorted by settlement,
+  string/comma coercion, % of float labelled mixed-dates; CN filing
+  rows date-only; ECO sorted with empty-vs-unexpected distinguished;
+  per-sink ticker normalization; `market_status` converts to ET and
+  `tzdata` is a dependency; Yahoo fallback interval/unknown-period
+  handling and honest source labels.
+- **G (deps/CI):** runtime dependencies trimmed to what `main.py`
+  imports (textual, textual-image, Pillow, yfinance, pandas, numpy,
+  matplotlib, ccxt, rich) plus `tzdata` and pinned `idna==3.21`
+  (version verified installed; ccxt declares 3.18, conflict
+  documented in README). openbb/openbb-core/scipy/numba/plotly/
+  vectorbt moved to the `research` extra, textual-serve/textual-dev
+  to the `serve` extra. CI: `permissions: contents: read`, job
+  timeouts, ruff pinned `ruff==0.14.2` (matching pre-commit),
+  push/PR runs ruff + offline tests only, live pilot is
+  workflow_dispatch/nightly. Action references remain version tags,
+  not SHAs. Version bumped to 0.4.0; output dirs (`screenshots/`,
+  `kpi_cache/` next to `main.py`) documented.
+- **H (tests):** pilot checks are collected and exit non-zero on
+  failure; decaying hard-coded live values replaced with
+  shape/range/structural checks; unique screenshot filenames parsed
+  from the printed path (glob fallback); WORLD panel and new BT
+  output fields checked; pilot logs go to a temp dir by default
+  (`--out-dir`/`PILOT_OUT_DIR`). New deterministic offline unit
+  tests in `tests/test_offline.py` cover the backtest (synthetic
+  crossover, gap exclusion, costs, validation), indicators
+  (RSI/Bollinger/cross/52w/weekly MACD), the XBRL parser
+  (scale/sign/typedMember/continuation/zero-dash/unit/member
+  exactness), Q4 derivation, YoY negative base, FC unit/EPS/
+  filed-date rules, FINRA/Nasdaq parsers, `market_status` DST
+  edges, `_parse_int`, ticker whitelist, and cache validation/TTL.
+- **J (sweep):** DES short blocks render regardless of yfinance
+  info; untyped yfinance values guarded (`n/a`, never invented
+  zeros); function validated before header/ticker mutation; chart
+  titles carry dates/source.
+
+Verification in this phase (offline only):
+
+- `python -m unittest discover -s tests -v`: **38 tests, OK**
+  (also via `python pilot_test.py --offline`, exit 0).
+- `ruff check .` and `ruff format --check .`: clean (venv ruff
+  0.17.6; CI pins 0.14.2 to match pre-commit).
+- **The full live pilot was not run in this phase** — it is run
+  separately against live data, and its result belongs in a
+  follow-up entry, not claimed here. No live backtest table is
+  published for v0.4.0 until that run happens; the README table was
+  removed as superseded rather than updated with unverified
+  numbers.
 
 ## v0.3.0 (Dec 10, 2026) — KPI, DES rebuild, pinned header
 
