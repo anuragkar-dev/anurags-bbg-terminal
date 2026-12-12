@@ -28,6 +28,8 @@ venv/
 ENV/
 env/
 .env
+.env.*
+!.env.example
 
 # Ruff / linters
 .ruff_cache/
@@ -38,7 +40,12 @@ env/
 *.log
 serve.log
 
-# Runtime KPI cache (24h SEC EDGAR data, regenerated per ticker)
+# Pilot TUI dumps (may contain rendered errors/keys; regenerate
+# with pilot_test.py --out-dir screenshots on purpose)
+screenshots/pilot-*.txt
+pilot-output/
+
+# Runtime KPI/FC cache (SEC EDGAR data, regenerated per ticker)
 kpi_cache/
 
 # OS
