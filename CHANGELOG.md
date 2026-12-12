@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.4.0 — 2026-12-11
+
+Audit-fix release. A read-only audit of 0.3.0 found correctness and
+honesty defects across the backtest, technicals, KPI/XBRL/FC
+pipeline, concurrency, security/privacy, data labelling,
+dependencies/CI and tests; this release addresses them. Git history
+was not examined by the audit, so secret/personal-data-in-history
+questions are unanswered, not cleared.
+
+- Backtest: true next-open fills (signal close t, fill open t+1,
+  overnight gap never earned; next-close fallback), Adj Close
+  total-return series, 0.2%/side costs (0.4% round trip) charged to
+  rule and buy & hold with forced final liquidation, warmup excluded
+  from both curves/clock, OOS boundary return and cost counted,
+  strict argument validation, actual span reported (no "10y" label
+  for short history), trades defined as position changes with
+  entries reported separately, fill/price-series reported in the
+  output. Previously published backtest numbers used the old
+  semantics and are superseded. vectorbt removed.
+- Technicals: GP fetches 5y; weekly MACD on completed weeks only;
+  52-week high from intraday highs; RSI extremes fixed; Bollinger
+  population std; true 20-session cross window.
+- KPI/XBRL/FC: ticker whitelist; exact unit/dimension matching
+  (typedMember included); amendments included; take rate
+  quarterly-only; Uber MD&A structural parsing with unit checks; FC
+  expected units, EPS never derived, valuation aligned by filing
+  date with staleness limits; partial results cached ~5 minutes and
+  labelled (complete 24h), atomic schema-v2 cache with validation;
+  YoY n/a on negative base; period-end date labels.
+- UI/concurrency: command generation token, header/WORLD in-flight
+  guards, WORLD panel updates in place, unique screenshot filenames
+  (`<ticker>-<kind>-<session>-<rand>.png`), DES short blocks render
+  regardless of yfinance info, errors surfaced in the TUI.
+- Privacy/security: `SEC_CONTACT_EMAIL` env var (placeholder
+  `you@example.com`) replaces the hard-coded personal address;
+  bounded HTTP reads; URL quoting; `.gitignore` covers pilot dumps
+  and `.env.*`.
+- Dependencies/CI: runtime deps trimmed to actual imports plus
+  `tzdata` and pinned `idna`; `serve` and `research` optional
+  extras; CI runs ruff (pinned 0.14.2) + offline tests on push/PR
+  with read-only permissions and timeouts, live pilot
+  manual/nightly.
+- Tests: pilot asserts structural checks and exits non-zero on
+  failure, writes logs to a temp dir by default; new deterministic
+  offline unit tests (`tests/test_offline.py`, 38 tests) for the
+  backtest, indicators, XBRL parser, Q4/YoY, FC rules, FINRA/Nasdaq
+  parsers, market-status DST, and cache validation.
+
 ## 0.3.0 — 2026-12-10
 
 - New command `KPI`: Qualtrim / Fiscal.ai-style company-specific metrics,
