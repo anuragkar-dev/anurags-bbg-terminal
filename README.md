@@ -49,6 +49,7 @@ active-ticker header" below.
 | `screenshots/nvda-gp.png` | NVDA GP chart, full-res PNG rendered by matplotlib |
 | `screenshots/nvda-gf.png` | NVDA GF chart, full-res PNG rendered by matplotlib |
 | `screenshots/<ticker>-kpi.png` | KPI charts, full-res PNG rendered by matplotlib (`uber-kpi.png`, `nvda-kpi.png`, `amzn-kpi.png`) |
+| `screenshots/<ticker>-fc.png` | FC Fiscal.ai-style chart grid, full-res PNG (`nvda-fc.png`, `meta-fc.png`, `cof-fc.png`, `axp-fc.png`) |
 | `screenshots/pilot-*.txt` | Full log text captured after each pilot command |
 | `kpi_cache/` | 24h disk cache of resolved KPI data, one JSON file per ticker (generated at runtime, gitignored) |
 | `.env.example` | Optional `FRED_API_KEY` placeholder — no real key is in this repo |
@@ -138,6 +139,25 @@ currently running service.)
   metrics) — never invented; a KPI with no data is listed under "Omitted",
   not guessed. KPI data is cached on disk for 24h per ticker
   (`kpi_cache/<TICKER>.json`). See the curated KPI map below.
+- **FC** — Fiscal.ai-style chart cards (3×4 grid, each card titled with
+  its latest value + change): drawdown from all-time high (full price
+  history, split-adjusted close), historical trailing P/E with the
+  current forward P/E marked (forward history has no free source, so
+  only the current value is shown, labelled as such), P/S, P/B,
+  EV/EBITDA, quarterly revenue / EPS / FCF bars with YoY labels,
+  gross/operating/net margin lines, diluted share count (split-adjusted),
+  dividend yield history, and book / tangible book value per share.
+  Banks (no current gross-profit / operating-income concepts) swap
+  EV/EBITDA and FCF for ROE (TTM) — neither is meaningful on a bank
+  balance sheet. Price is yfinance; fundamentals are SEC EDGAR company
+  facts XBRL, quarterly values reported or derived from cumulative YTD
+  chains (Q4 = FY − 9M). Valuation history aligns month-end price with
+  the last four reported quarters by period end (filing lag not
+  modelled) and uses diluted weighted-average shares, so P/S, P/B and
+  EV are approximations — labelled in the output table. A chart with no
+  reliable data is omitted and listed, never invented. Fundamentals are
+  cached 24h per ticker (`kpi_cache/<TICKER>-fc.json`); price is
+  refetched every run.
 - **DES** — Bloomberg DES screen: security header (same as CN), company
   description paragraph, Company Information (address, phone, website,
   employees, sector, industry, country, fiscal year end from SEC
@@ -262,6 +282,7 @@ Commands are case-insensitive. Type in the top command line, Enter to run.
 | `NVDA GP` | Price chart — real candles + volume + SMA20/50/200 + technicals strip (any ticker works: `AAPL GP`) |
 | `NVDA GF` | Fundamentals graph — revenue / net income / EPS / margins + latest values table |
 | `NVDA KPI` | Company-specific metrics — one small chart per KPI (max 6), latest value + YoY in each title, latest-values table; SEC EDGAR XBRL + MD&A, never invented |
+| `NVDA FC` | Fiscal.ai-style charts — drawdown from ATH, historical trailing P/E (+ current forward P/E), P/S, P/B, EV/EBITDA or ROE for banks, quarterly revenue/EPS/FCF bars with YoY, margins, share count, dividend yield, book/tangible book per share; yfinance + SEC EDGAR XBRL |
 | `NVDA DES` | Bloomberg DES screen — description, company information, market data, Nasdaq short interest + FINRA daily short volume |
 | `NVDA FA` | Financials — annual income statement, balance sheet, cash flow |
 | `NVDA CN` | Company news — Bloomberg CN layout (see Panels) |
@@ -281,7 +302,7 @@ Default ticker is NVDA. If you type just a ticker (`NVDA`), it runs `GP`.
 ```bash
 ruff check .        # lint (line length 100, see pyproject.toml)
 ruff format .       # format
-python pilot_test.py  # headless pilot: all 11 commands, saves screenshots/nvda-gp.svg
+python pilot_test.py  # headless pilot: all commands, saves screenshots/nvda-gp.svg
 ```
 
 ## Known limitations (honest list)

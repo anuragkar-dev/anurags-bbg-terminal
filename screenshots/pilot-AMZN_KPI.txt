@@ -9,6 +9,12 @@ COMMANDS  (case-insensitive, type in the top command line, Enter to run)
                            MAPC, take rate; AMZN AWS/ads; META Reality Labs;
                            NVDA Data Center/Gaming; GOOG YouTube/Cloud;
                            AVGO segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
+  <TICKER> FC              Fiscal.ai-style charts: drawdown from all-time
+                           high, historical trailing P/E (+ current forward
+                           P/E), P/S, P/B, EV/EBITDA (ROE for banks),
+                           quarterly revenue/EPS/FCF bars with YoY labels,
+                           margins, share count, dividend yield, book value
+                           per share. yfinance price + SEC EDGAR XBRL.
   <TICKER> DES             company description, market data, short interest
                            (Nasdaq) + daily short volume (FINRA)
   <TICKER> FA              financials (annual income / balance / cash flow)
@@ -28,42 +34,42 @@ Default ticker: NVDA.  Examples: NVDA GP, NVDA GF, AAPL DES, BT NVDA SMA 50 200
 Loading WORLD panel (60s refresh)...
 
 > NVDA GP
-GP NVDA  --  126.42  chg -4.83%  [yfinance]  2025-12-10 to 2026-12-10
+GP NVDA  --  127.53  chg +1.56%  [yfinance]  2025-12-12 to 2026-12-11
 
 Chart PNG: 
 /home/hatch/workspace/bloomberg-terminal-publish/screenshots/nvda-gp.png
 TECHNICALS  (why each one matters, in one line)
-  SMA 20/50/200   147.68 / 186.92 / 200.53    -- price below all three: 
+  SMA 20/50/200   145.71 / 184.84 / 200.23    -- price below all three: 
 downtrend; the trend filter for every trade idea
-  50 vs 200       SMA50 below SMA200          -- death cross 9 sessions ago 
+  50 vs 200       SMA50 below SMA200          -- death cross 10 sessions ago 
 (2026-11-27): the long-trend regime just flipped
-  Dist to SMA200  -37.0%                      -- how stretched price is vs the 
+  Dist to SMA200  -36.3%                      -- how stretched price is vs the 
 long trend; far below = washed out
-  RSI(14)         31.3 (neutral)              -- momentum gauge; <30 oversold, 
+  RSI(14)         32.6 (neutral)              -- momentum gauge; <30 oversold, 
 >70 overbought, extremes mark turns
-  MACD daily      -15.12 / sig -14.76 (hist -0.36)-- daily momentum: histogram 
+  MACD daily      -15.17 / sig -14.85 (hist -0.32)-- daily momentum: histogram 
 >0 means momentum is building up
-  MACD weekly     -17.00 / sig -6.04 (hist -10.96)-- weekly trend check: daily 
+  MACD weekly     -16.91 / sig -6.03 (hist -10.88)-- weekly trend check: daily 
 signals only count if weekly agrees
-  Bollinger %B    0.08  (+3.4% vs lower band) -- %B near 0 = price riding the 
+  Bollinger %B    0.14  (+6.1% vs lower band) -- %B near 0 = price riding the 
 lower band, stretched down
-  Williams %R     -96 (oversold)              -- short-term washout gauge; under
+  Williams %R     -92 (oversold)              -- short-term washout gauge; under
 -80 = sellers exhausted
-  CCI(20)         -134 (oversold)             -- trend-exhaustion gauge; under 
+  CCI(20)         -122 (oversold)             -- trend-exhaustion gauge; under 
 -100 = stretched to the downside
-  52w high        -47.2% vs 239.24            -- drawdown from the high: how 
+  52w high        -46.7% vs 239.24            -- drawdown from the high: how 
 much has already been given back
-  1M / 3M return  -25.1% / -42.1%             -- short-term momentum: is the 
+  1M / 3M return  -26.6% / -39.5%             -- short-term momentum: is the 
 tape actually turning, or just bouncing
-  Rel volume      0.6x 20d avg                -- participation: a move on >1.5x 
+  Rel volume      0.7x 20d avg                -- participation: a move on >1.5x 
 volume is real, on thin volume it is noise
-  ATR(14)         8.3% of price               -- expected daily swing: size the 
+  ATR(14)         7.9% of price               -- expected daily swing: size the 
 position off this, not off vibes
 
 
 > NVDA DES
 NVDA NMS NVIDIA Corporation
-126.46  -6.36 (-4.79%)  Vol 204M  O 130.77  H 132.89  L 125.41  At 15:24 ET
+127.53  +1.96 (+1.56%)  Vol 272M  O 125.33  H 128.92  L 123.88  At 18:56 ET
 
 DESCRIPTION
 NVIDIA Corporation operates as a data center scale AI infrastructure company in 
@@ -99,36 +105,37 @@ United States
   Fiscal year end       January 31
 
 MARKET DATA
-  Market cap            3,053.63B
-  Shares outstanding    24,147,000,000
-  Float                 23,188,284,580
-  52-week high / low    243.37 / 124.50
+  Market cap            3,060.72B
+  Shares outstanding    24,000,000,000
+  Float                 23,086,320,000
+  52-week high / low    243.37 / 123.88
   Beta                  2.32
-  Dividend yield        77.00%
-  Trailing P/E          13.28
-  Forward P/E           7.59
-  Average volume        205M
+  Dividend yield        80.00%
+  Trailing P/E          13.70
+  Forward P/E           7.66
+  Average volume        208M
 
 SHORT INTEREST
   Shares short          333,748,482
-  % of float            1.44%
+  % of float            1.45%
   Days to cover         1.0
   Avg daily volume      397,322,858
   Prior settlement      11/13/2026: 305,326,286  (+9.3%)
   [Nasdaq, settlement 11/30/2026 — twice-monthly, lags ~2 weeks, not live]
 
 SHORT VOLUME (DAILY)
-  Short volume          24,298,351
-  Short exempt volume   341,906
-  Total volume          107,722,647
-  Short % of volume     22.6%
-  [FINRA daily short sale file, 2026-12-09 — 1-day-lag flow data (shares shorted
+  Short volume          37,746,392
+  Short exempt volume   449,822
+  Total volume          113,610,071
+  Short % of volume     33.2%
+  [FINRA daily short sale file, 2026-12-11 — 1-day-lag flow data (shares shorted
 that day), not the outstanding short position]
 
 Suggested Functions
   GP  Price chart with candles + technicals
   GF  Fundamentals graph
   KPI  Company-specific metrics
+  FC  Fiscal.ai-style charts
   FA  Financials: income / balance / cash flow
   CN  Company news, Bloomberg CN layout
   ANR  Get analyst recommendations & ratings

@@ -116,7 +116,7 @@ def _yf_history(ticker: str, period: str = "1y", interval: str = "1d") -> pd.Dat
     # dance). Stooq was tried first on this VM and is blocked by a
     # JavaScript browser-verification challenge, so it is not used.
     try:
-        rng = {"5d": "5d", "1y": "1y", "10y": "10y"}.get(period, "1y")
+        rng = {"5d": "5d", "1y": "1y", "10y": "10y", "max": "max"}.get(period, "1y")
         sym = urllib.parse.quote(ticker, safe="")
         url = f"https://query2.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval=1d"
         req = urllib.request.Request(
@@ -1973,6 +1973,799 @@ def render_kpi_chart(ticker: str, series_list: list[dict], out_path: Path) -> Pa
     return out_path
 
 
+# ---------------------------------------------------------------- FC
+# Fiscal.ai-style chart cards: drawdown from all-time high, historical
+# trailing P/E (+ current forward P/E), P/S, P/B, EV/EBITDA, quarterly
+# revenue / EPS / FCF bars with YoY labels, margin lines, share count,
+# dividend yield, book value per share. One PNG, 3x4 grid of cards,
+# each card titled with its latest value + change, Fiscal.ai layout
+# (title, big latest value, clean axes, y-grid only) on the Bloomberg
+# palette.
+#
+# Data, free only, never invented — a chart with no data is omitted and
+# listed as omitted:
+#  - Price: yfinance full history, split-adjusted close (not dividend
+#    adjusted). Drawdown is vs the running all-time closing high.
+#  - Fundamentals: SEC EDGAR company facts API (standard taxonomy).
+#    Quarterly values are reported quarters where tagged, else derived
+#    from cumulative YTD chains (Q4 = FY - 9M, cash-flow quarters the
+#    same way). Valuation history aligns month-end price with the last
+#    four reported quarters by period end (filing lag is NOT modelled;
+#    labelled on-chart). Shares = diluted weighted-average shares from
+#    the latest quarter, so P/S, P/B and EV are approximations.
+#  - Forward P/E: current value only (yfinance info). No free source
+#    carries historical forward estimates, so no history is drawn.
+#  - Banks (no gross profit / operating income concepts): EV/EBITDA
+#    and FCF are not meaningful, so book/tangible book per share and
+#    ROE take those slots.
+
+FC_CACHE_TTL_SECONDS = 24 * 3600
+
+_FC_CONCEPTS = {
+    # Revenue candidates in priority order; the first whose latest
+    # period end is current wins (AXP total revenue is
+    # RevenuesNetOfInterestExpense; META's Revenues went stale in 2018
+    # when it switched to the contract-revenue concept; COF Revenues is
+    # total net revenue while its contract revenue is noninterest only).
+    "revenue": [
+        "RevenuesNetOfInterestExpense",
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+    ],
+    "net_income": ["NetIncomeLoss"],
+    "eps": ["EarningsPerShareDiluted"],
+    "gross_profit": ["GrossProfit"],
+    "cost_of_revenue": ["CostOfRevenue"],
+    "operating_income": ["OperatingIncomeLoss"],
+    "shares_diluted": ["WeightedAverageNumberOfDilutedSharesOutstanding"],
+    "equity": ["StockholdersEquity"],
+    "goodwill": ["Goodwill"],
+    "intangibles": ["IntangibleAssetsNetExcludingGoodwill"],
+    "ocf": ["NetCashProvidedByUsedInOperatingActivities"],
+    "capex": [
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+        "PaymentsToAcquireProductiveAssets",
+    ],
+    "cash": ["CashAndCashEquivalentsAtCarryingValue"],
+    "debt_noncurrent": ["LongTermDebtNoncurrent"],
+    "debt_current": ["LongTermDebtCurrent", "DebtCurrent"],
+    "da": ["DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet"],
+}
+
+
+def _fc_companyfacts(ticker: str) -> dict:
+    """Raw us-gaap facts dict from the company facts API, or {}."""
+    cik = _ticker_to_cik(ticker)
+    if not cik:
+        return {}
+    try:
+        req = urllib.request.Request(
+            f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", headers=EDGAR_HEADERS
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.load(r)
+        return data.get("facts", {}).get("us-gaap", {})
+    except Exception:
+        return {}
+
+
+def _fc_rows(gaap: dict, concept: str) -> list[dict]:
+    """All facts for a concept as {start, end, val, filed} dicts,
+    deduped by (start, end) keeping the latest filed value (restated
+    values win). Instant facts have start=None."""
+    entry = gaap.get(concept)
+    if not entry:
+        return []
+    units = entry.get("units", {})
+    rows = []
+    for unit_rows in units.values():
+        rows.extend(unit_rows)
+        break  # first unit only (USD, USD/shares, or shares)
+    best: dict = {}
+    for v in rows:
+        try:
+            end = _dt.date.fromisoformat(str(v.get("end"))[:10])
+            val = float(v["val"])
+            start = _dt.date.fromisoformat(str(v["start"])[:10]) if v.get("start") else None
+        except Exception:
+            continue
+        key = (start, end)
+        filed = str(v.get("filed", ""))
+        if key not in best or filed >= best[key]["filed"]:
+            best[key] = {"start": start, "end": end, "val": val, "filed": filed}
+    return sorted(best.values(), key=lambda r: (r["end"], r["start"] or r["end"]))
+
+
+def _fc_quarterly(rows: list[dict], derive: bool = True) -> list[tuple]:
+    """Quarterly [(end, value)] from duration facts: reported quarters
+    (80-100 days) plus quarters derived by differencing cumulative YTD
+    chains that share a fiscal-year start (covers Q4 = FY - 9M and
+    cash-flow quarters, which are only filed cumulatively)."""
+    quarters: dict = {}
+    chains: dict = {}
+    for r in rows:
+        if r["start"] is None:
+            continue
+        dur = (r["end"] - r["start"]).days
+        if 80 <= dur <= 100:
+            quarters[r["end"]] = r["val"]
+        chains.setdefault(r["start"], []).append(r)
+    if not derive:
+        return sorted(quarters.items())
+    for chain in chains.values():
+        chain.sort(key=lambda r: r["end"])
+        for prev, cur in zip(chain, chain[1:]):
+            gap = (cur["end"] - prev["end"]).days
+            if 80 <= gap <= 100:
+                quarters.setdefault(cur["end"], cur["val"] - prev["val"])
+    return sorted(quarters.items())
+
+
+def _fc_instant(rows: list[dict]) -> list[tuple]:
+    """Instant [(end, value)] balance-sheet points, one per period end,
+    keeping only quarter-ish spacing (drops stray comparative dates
+    closer than 60 days to the previous kept point, newest wins)."""
+    pts = sorted((r["end"], r["val"]) for r in rows if r["start"] is None)
+    kept: list[tuple] = []
+    for end, val in pts:
+        if kept and (end - kept[-1][0]).days < 60:
+            kept[-1] = (end, val)
+        else:
+            kept.append((end, val))
+    return kept
+
+
+def _fc_pick_series(gaap: dict, concepts: list[str], kind: str):
+    """First concept (priority order) whose latest period end is within
+    200 days of the freshest candidate. Returns (concept, points)."""
+    candidates = []
+    for concept in concepts:
+        rows = _fc_rows(gaap, concept)
+        if kind == "quarterly":
+            # Weighted-average share counts are averages, not flows:
+            # differencing cumulative values produces nonsense.
+            pts = _fc_quarterly(
+                rows, derive=concept != "WeightedAverageNumberOfDilutedSharesOutstanding"
+            )
+        else:
+            pts = _fc_instant(rows)
+        if len(pts) >= 4:
+            candidates.append((concept, pts))
+    if not candidates:
+        return None, []
+    freshest = max(pts[-1][0] for _, pts in candidates)
+    for concept, pts in candidates:
+        if (freshest - pts[-1][0]).days <= 200:
+            return concept, pts
+    return candidates[0]
+
+
+def _fc_ttm(pts: list[tuple]) -> list[tuple]:
+    """Trailing-twelve-month sum at each quarter end (needs 4 quarters
+    spanning roughly a year, so gaps do not silently annualise)."""
+    out = []
+    for i in range(3, len(pts)):
+        window = pts[i - 3 : i + 1]
+        span = (window[-1][0] - window[0][0]).days
+        if 240 <= span <= 330:
+            out.append((pts[i][0], sum(v for _, v in window)))
+    return out
+
+
+def _fc_asof(pts: list[tuple], when: _dt.date):
+    """Latest value with period end <= when, or None."""
+    val = None
+    for end, v in pts:
+        if end <= when:
+            val = v
+        else:
+            break
+    return val
+
+
+def fetch_fiscal(ticker: str) -> dict:
+    """All FC inputs for a ticker, disk-cached 24h in
+    kpi_cache/<TICKER>-fc.json (price history excluded from the cache;
+    it is refetched so drawdown/valuation endpoints stay current)."""
+    ticker = ticker.upper()
+    cache_path = KPI_CACHE_DIR / f"{ticker}-fc.json"
+    fundamentals = None
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text())
+            if time.time() - cached.get("fetched_at", 0) < FC_CACHE_TTL_SECONDS:
+                fundamentals = cached["data"]
+        except Exception:
+            fundamentals = None
+    if fundamentals is None:
+        gaap = _fc_companyfacts(ticker)
+        fundamentals = {"concepts": {}, "series": {}}
+        for name, concepts in _FC_CONCEPTS.items():
+            kind = (
+                "instant"
+                if name
+                in (
+                    "equity",
+                    "goodwill",
+                    "intangibles",
+                    "cash",
+                    "debt_noncurrent",
+                    "debt_current",
+                )
+                else "quarterly"
+            )
+            concept, pts = _fc_pick_series(gaap, concepts, kind)
+            if concept:
+                fundamentals["concepts"][name] = concept
+                fundamentals["series"][name] = [(str(e), v) for e, v in pts]
+        try:
+            KPI_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps({"ticker": ticker, "fetched_at": time.time(), "data": fundamentals})
+            )
+        except Exception:
+            pass
+    series = {
+        name: [(_dt.date.fromisoformat(e), v) for e, v in pts]
+        for name, pts in fundamentals.get("series", {}).items()
+    }
+    splits = []
+    if yf is not None:
+        try:
+            sp = yf.Ticker(ticker).splits
+            if sp is not None and not sp.empty:
+                splits = [(idx.date(), float(v)) for idx, v in sp.items() if float(v) > 0]
+        except Exception:
+            splits = []
+    if splits and series.get("shares_diluted"):
+        adjusted = []
+        for end, v in series["shares_diluted"]:
+            factor = 1.0
+            for split_date, ratio in splits:
+                if split_date > end:
+                    factor *= ratio
+            adjusted.append((end, v * factor))
+        series["shares_diluted"] = adjusted
+    if series.get("shares_diluted"):
+        pts = series["shares_diluted"]
+        cleaned = []
+        for i, (end, v) in enumerate(pts):
+            window = sorted(w for _, w in pts[max(0, i - 4) : i + 5] if w > 0)
+            median = window[len(window) // 2] if window else v
+            if median > 0 and 0.4 <= v / median <= 2.5:
+                cleaned.append((end, v))
+        if len(cleaned) >= 8:
+            series["shares_diluted"] = cleaned
+    price = _yf_history(ticker, period="max")
+    info = fetch_description(ticker)
+    dividends = []
+    if yf is not None:
+        try:
+            div = yf.Ticker(ticker).dividends
+            if div is not None and not div.empty:
+                dividends = [(idx.date(), float(v)) for idx, v in div.items()]
+        except Exception:
+            dividends = []
+    return {
+        "ticker": ticker,
+        "series": series,
+        "concepts": fundamentals.get("concepts", {}),
+        "price": price,
+        "price_source": price.attrs.get("source", "yfinance"),
+        "info": info,
+        "dividends": dividends,
+    }
+
+
+def _fc_monthly_close(price: pd.DataFrame) -> list[tuple]:
+    """Month-end split-adjusted closes [(date, close)], last 15 years."""
+    if price is None or price.empty:
+        return []
+    close = price["Close"].dropna()
+    monthly = close.resample("ME").last().dropna()
+    cutoff = monthly.index[-1] - pd.DateOffset(years=15)
+    monthly = monthly[monthly.index >= cutoff]
+    return [(idx.date(), float(v)) for idx, v in monthly.items()]
+
+
+def _fc_valuation_series(data: dict) -> dict:
+    """Monthly valuation history: trailing P/E, P/S, P/B, EV/EBITDA,
+    dividend yield. Each is [(date, value)] with only real inputs."""
+    s = data["series"]
+    monthly = _fc_monthly_close(data["price"])
+    out: dict[str, list[tuple]] = {"pe": [], "ps": [], "pb": [], "ev_ebitda": [], "div_yield": []}
+    if not monthly:
+        return out
+    ni_ttm = _fc_ttm(s.get("net_income", []))
+    rev_ttm = _fc_ttm(s.get("revenue", []))
+    op_ttm = _fc_ttm(s.get("operating_income", []))
+    da_ttm = _fc_ttm(s.get("da", []))
+    shares = s.get("shares_diluted", [])
+    equity = s.get("equity", [])
+    cash = s.get("cash", [])
+    debt_nc = s.get("debt_noncurrent", [])
+    debt_c = s.get("debt_current", [])
+    dividends = data.get("dividends", [])
+    for when, px in monthly:
+        sh = _fc_asof(shares, when)
+        ni = _fc_asof(ni_ttm, when)
+        if sh and ni and ni > 0:
+            out["pe"].append((when, px * sh / ni))
+        rev = _fc_asof(rev_ttm, when)
+        if sh and rev and rev > 0:
+            out["ps"].append((when, px * sh / rev))
+        eq = _fc_asof(equity, when)
+        if sh and eq and eq > 0:
+            out["pb"].append((when, px / (eq / sh)))
+        op = _fc_asof(op_ttm, when)
+        da = _fc_asof(da_ttm, when)
+        if sh and op is not None and da is not None and (op + da) > 0:
+            ev = px * sh + (_fc_asof(debt_nc, when) or 0) + (_fc_asof(debt_c, when) or 0)
+            ev -= _fc_asof(cash, when) or 0
+            out["ev_ebitda"].append((when, ev / (op + da)))
+        if dividends and px > 0:
+            ttm_div = sum(v for d, v in dividends if when - _dt.timedelta(days=365) < d <= when)
+            if ttm_div > 0:
+                out["div_yield"].append((when, ttm_div / px * 100))
+    # Valuation history is only meaningful once fundamentals exist;
+    # trim each series to the last 10 years for readability.
+    for key, pts in out.items():
+        if pts:
+            cutoff = pts[-1][0] - _dt.timedelta(days=365 * 10)
+            out[key] = [(d, v) for d, v in pts if d >= cutoff]
+    return out
+
+
+def _fc_card(ax, title: str, subtitle: str, sub_color: str = WHITE):
+    """Fiscal.ai-style card header: title, big latest value, clean axes."""
+    ax.set_facecolor("#0A0A0A")
+    ax.set_title(
+        title.replace("$", r"\$"), color=WHITE, loc="left", fontsize=11, fontweight="bold", pad=22
+    )
+    ax.text(
+        0,
+        1.04,
+        subtitle.replace("$", r"\$"),
+        transform=ax.transAxes,
+        color=sub_color,
+        fontsize=10,
+        va="bottom",
+        ha="left",
+    )
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["bottom"].set_color(GRAY)
+    ax.grid(True, axis="y", color=GRAY, alpha=0.35, linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.tick_params(axis="both", labelsize=8, colors=MUTED, length=0)
+
+
+def _fc_date_ticks(ax, dates: list):
+    if not dates:
+        return
+    step = max(1, len(dates) // 5)
+    idx = list(range(0, len(dates), step))
+    ax.set_xticks(idx)
+    ax.set_xticklabels([dates[i].strftime("%Y") for i in idx], fontsize=8)
+
+
+def _fc_line_card(ax, title, pts, fmt, color=BLUE, avg_line=False, fill=True):
+    """Smooth line card for a [(date, value)] series. Returns subtitle."""
+    dates = [d for d, _ in pts]
+    vals = [v for _, v in pts]
+    x = list(range(len(pts)))
+    ax.plot(x, vals, color=color, linewidth=1.8)
+    if fill:
+        ax.fill_between(x, vals, min(vals), color=color, alpha=0.10)
+    if avg_line and len(vals) >= 12:
+        avg = sum(vals) / len(vals)
+        ax.axhline(avg, color=MUTED, linewidth=1, linestyle="--")
+        ax.text(
+            len(vals) - 1,
+            avg,
+            f" avg {fmt(avg)}",
+            color=MUTED,
+            fontsize=8,
+            va="bottom",
+            ha="right",
+        )
+    _fc_date_ticks(ax, dates)
+    return fmt(vals[-1])
+
+
+def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
+    """Quarterly bar card (last 12 quarters) with value labels and
+    optional YoY % labels. Returns subtitle with latest + YoY."""
+    pts = pts[-12:]
+    dates = [d for d, _ in pts]
+    vals = [v for _, v in pts]
+    x = list(range(len(pts)))
+    colors = [color if v >= 0 else RED for v in vals]
+    ax.bar(x, vals, color=colors, width=0.62)
+    top = max(vals) if vals else 0
+    bottom = min(vals) if vals else 0
+    span = (top - bottom) or 1
+    ax.set_ylim(bottom - span * 0.12, top + span * 0.22)
+    for i, (d, v) in enumerate(pts):
+        label = fmt(v)
+        if yoy_labels:
+            yoy = _kpi_yoy(pts[: i + 1], "quarterly")
+            if yoy is not None:
+                label += f"\n{yoy:+.0f}%"
+        ax.text(
+            i,
+            v + span * 0.03 if v >= 0 else v - span * 0.03,
+            label.replace("$", r"\$"),
+            color=WHITE,
+            fontsize=7,
+            ha="center",
+            va="bottom" if v >= 0 else "top",
+        )
+    from matplotlib.ticker import FuncFormatter
+
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _fmt_compact(v)))
+    step = max(1, len(dates) // 6)
+    ax.set_xticks(x[::step])
+    ax.set_xticklabels([_kpi_period_label(dates[i], "quarterly") for i in x[::step]], fontsize=7)
+    yoy = _kpi_yoy(pts, "quarterly")
+    sub = fmt(vals[-1])
+    if yoy is not None:
+        sub += f"  ({yoy:+.1f}% YoY)"
+    return sub
+
+
+def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, list[str]]:
+    """Fiscal.ai-style chart grid (max 12 cards). Returns
+    (png_path, table_lines) where table_lines carry each card's latest
+    value, source, and the omitted list."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+
+    _mpl_style()
+    s = data["series"]
+    info = data.get("info", {})
+    val = _fc_valuation_series(data)
+    rev_latest = s["revenue"][-1][0] if s.get("revenue") else None
+
+    def _current(name):
+        pts = s.get(name, [])
+        return bool(pts) and rev_latest is not None and (rev_latest - pts[-1][0]).days <= 200
+
+    is_bank = not _current("gross_profit") and not _current("operating_income")
+    cards: list[tuple[str, callable]] = []
+    lines: list[str] = []
+    omitted: list[str] = []
+
+    def money(v):
+        return _fmt_compact(v, money=True)
+
+    def mult(v):
+        return f"{v:.1f}x"
+
+    def pct(v):
+        return f"{v:.1f}%"
+
+    # 1. Drawdown from all-time high (weekly closes, full history).
+    price = data["price"]
+    if price is not None and not price.empty:
+        close = price["Close"].dropna()
+        weekly = close.resample("W").last().dropna()
+        ath = weekly.cummax()
+        dd = (weekly / ath - 1) * 100
+        pts = [(idx.date(), float(v)) for idx, v in dd.items()]
+        ath_price = float(close.max())
+        ath_date = close.idxmax().date()
+        cur_dd = pts[-1][1]
+        max_dd = min(v for _, v in pts)
+
+        def draw_dd(ax, pts=pts, cur_dd=cur_dd, ath_price=ath_price, ath_date=ath_date):
+            dates = [d for d, _ in pts]
+            vals = [v for _, v in pts]
+            x = list(range(len(pts)))
+            ax.plot(x, vals, color=RED, linewidth=1.4)
+            ax.fill_between(x, vals, 0, color=RED, alpha=0.22)
+            ax.axhline(0, color=MUTED, linewidth=0.8)
+            _fc_date_ticks(ax, dates)
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
+            sub = f"{cur_dd:.1f}%  (ATH ${ath_price:,.2f} on {ath_date})"
+            _fc_card(ax, "Drawdown from all-time high", sub, RED if cur_dd < -1 else GREEN)
+
+        cards.append(("Drawdown from all-time high", draw_dd))
+        lines.append(
+            f"  {'Drawdown from ATH':<34}{cur_dd:>10.1f}%  ATH ${ath_price:,.2f} {ath_date},"
+            f" worst {max_dd:.1f}%  [{data['price_source']} split-adj close]"
+        )
+    else:
+        omitted.append("Drawdown from all-time high (no price history)")
+
+    # 2. Historical trailing P/E + current forward P/E.
+    if len(val["pe"]) >= 12:
+        fwd_pe = info.get("forwardPE")
+        fwd_eps = info.get("forwardEps")
+
+        def draw_pe(ax, pts=val["pe"], fwd_pe=fwd_pe, fwd_eps=fwd_eps):
+            sub = _fc_line_card(ax, "P/E", pts, mult, color=YELLOW, avg_line=True)
+            if fwd_pe:
+                ax.axhline(fwd_pe, color=GREEN, linewidth=1.2, linestyle=":")
+                ax.text(
+                    len(pts) - 1,
+                    fwd_pe,
+                    f" fwd {fwd_pe:.1f}x",
+                    color=GREEN,
+                    fontsize=8,
+                    va="bottom",
+                    ha="right",
+                )
+                sub += f" trailing  |  {fwd_pe:.1f}x forward (current only)"
+            _fc_card(ax, "Price / earnings (trailing)", sub)
+
+        cards.append(("P/E (trailing)", draw_pe))
+        lines.append(
+            f"  {'P/E trailing':<34}{val['pe'][-1][1]:>10.1f}x"
+            + (
+                f"  forward {fwd_pe:.1f}x (fwd EPS {fwd_eps}, yfinance info, current only)"
+                if fwd_pe
+                else "  forward n/a"
+            )
+            + "  [mkt cap / TTM net income, diluted shares approx, EDGAR]"
+        )
+    else:
+        omitted.append("Historical P/E (TTM EPS history too thin or negative)")
+
+    # 3-5. P/S, P/B, EV/EBITDA (or ROE for banks).
+    for key, title, note in (
+        ("ps", "Price / sales (TTM)", "mkt cap / TTM revenue, diluted shares approx"),
+        ("pb", "Price / book", "price / (equity per diluted share) approx"),
+    ):
+        if len(val[key]) >= 12:
+
+            def draw_mult(ax, pts=val[key], title=title):
+                sub = _fc_line_card(ax, title, pts, mult, color=BLUE, avg_line=True)
+                _fc_card(ax, title, sub)
+
+            cards.append((title, draw_mult))
+            lines.append(f"  {title:<34}{val[key][-1][1]:>10.1f}x  [{note}, EDGAR]")
+        else:
+            omitted.append(f"{title} (history too thin)")
+
+    if is_bank:
+        # ROE (TTM net income / latest equity) replaces EV/EBITDA.
+        ni_ttm = _fc_ttm(s.get("net_income", []))
+        roe_pts = []
+        for end, ni in ni_ttm:
+            eq = _fc_asof(s.get("equity", []), end)
+            if eq and eq > 0:
+                roe_pts.append((end, ni / eq * 100))
+        roe_pts = roe_pts[-40:]
+        if len(roe_pts) >= 8:
+
+            def draw_roe(ax, pts=roe_pts):
+                sub = _fc_line_card(ax, "ROE", pts, pct, color=GREEN, avg_line=True)
+                _fc_card(ax, "Return on equity (TTM)", sub)
+
+            cards.append(("ROE (TTM)", draw_roe))
+            lines.append(
+                f"  {'ROE (TTM)':<34}{roe_pts[-1][1]:>10.1f}%  [TTM net income / equity, EDGAR]"
+            )
+        else:
+            omitted.append("ROE (history too thin)")
+        omitted.append("EV/EBITDA (not meaningful for a bank balance sheet)")
+    elif len(val["ev_ebitda"]) >= 12:
+
+        def draw_ev(ax, pts=val["ev_ebitda"]):
+            sub = _fc_line_card(ax, "EV/EBITDA", pts, mult, color=ORANGE, avg_line=True)
+            _fc_card(ax, "EV / EBITDA (TTM)", sub)
+
+        cards.append(("EV/EBITDA", draw_ev))
+        lines.append(
+            f"  {'EV/EBITDA':<34}{val['ev_ebitda'][-1][1]:>10.1f}x"
+            "  [EV approx: mkt cap + debt - cash; EBITDA = op inc + D&A, EDGAR]"
+        )
+    else:
+        omitted.append("EV/EBITDA (operating income / D&A history too thin)")
+
+    # 6. Revenue quarterly bars with YoY labels.
+    if len(s.get("revenue", [])) >= 8:
+
+        def draw_rev(ax, pts=s["revenue"]):
+            sub = _fc_bar_card(ax, "Revenue", pts, money, color=BLUE, yoy_labels=True)
+            _fc_card(ax, "Revenue (quarterly)", sub)
+
+        cards.append(("Revenue (quarterly)", draw_rev))
+        rev = s["revenue"]
+        lines.append(
+            f"  {'Revenue (quarter)':<34}{money(rev[-1][1]):>10}  {rev[-1][0]}"
+            f"  [EDGAR {data['concepts'].get('revenue', '')}]"
+        )
+    else:
+        omitted.append("Revenue bars (quarterly history too thin)")
+
+    # 7. EPS quarterly bars.
+    if len(s.get("eps", [])) >= 8:
+
+        def draw_eps(ax, pts=s["eps"]):
+            sub = _fc_bar_card(ax, "EPS", pts, lambda v: f"${v:.2f}", color=GREEN)
+            _fc_card(ax, "Diluted EPS (quarterly)", sub)
+
+        cards.append(("Diluted EPS (quarterly)", draw_eps))
+        eps = s["eps"]
+        lines.append(f"  {'Diluted EPS (quarter)':<34}${eps[-1][1]:>9.2f}  {eps[-1][0]}  [EDGAR]")
+    else:
+        omitted.append("EPS bars (quarterly history too thin)")
+
+    # 8. Margins (gross / operating / net, whichever exist).
+    margin_series = []
+    rev_by_end = dict(s.get("revenue", []))
+    if _current("gross_profit"):
+        margin_series.append(("Gross", s["gross_profit"], ORANGE))
+    elif s.get("cost_of_revenue"):
+        gross = [(e, rev_by_end[e] - v) for e, v in s["cost_of_revenue"] if e in rev_by_end]
+        if gross:
+            margin_series.append(("Gross", gross, ORANGE))
+    if _current("operating_income"):
+        margin_series.append(("Operating", s["operating_income"], BLUE))
+    if s.get("net_income"):
+        margin_series.append(("Net", s["net_income"], GREEN))
+    margin_pts = []
+    for label, pts, color in margin_series:
+        mp = [(e, v / rev_by_end[e] * 100) for e, v in pts if e in rev_by_end and rev_by_end[e]][
+            -20:
+        ]
+        if len(mp) >= 8:
+            margin_pts.append((label, mp, color))
+    if margin_pts:
+
+        def draw_margins(ax, margin_pts=margin_pts):
+            subs = []
+            for label, mp, color in margin_pts:
+                x = list(range(len(mp)))
+                ax.plot(x, [v for _, v in mp], color=color, linewidth=1.8, label=label)
+                subs.append(f"{label} {mp[-1][1]:.1f}%")
+            _fc_date_ticks(ax, [d for d, _ in margin_pts[-1][1]])
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
+            ax.legend(loc="best", facecolor="#0A0A0A", edgecolor=GRAY, labelcolor=WHITE, fontsize=8)
+            _fc_card(ax, "Margins (quarterly)", "  |  ".join(subs))
+
+        cards.append(("Margins", draw_margins))
+        lines.append(
+            "  "
+            + f"{'Margins (quarter)':<34}"
+            + "  ".join(f"{label} {mp[-1][1]:.1f}%" for label, mp, _ in margin_pts)
+            + "  [EDGAR]"
+        )
+    else:
+        omitted.append("Margins (revenue history too thin)")
+
+    # 9. FCF quarterly bars (non-banks) / book value per share (banks).
+    if not is_bank and s.get("ocf") and s.get("capex"):
+        capex_by_end = dict(s["capex"])
+        fcf = [(e, v - capex_by_end[e]) for e, v in s["ocf"] if e in capex_by_end]
+        if len(fcf) >= 8:
+
+            def draw_fcf(ax, pts=fcf):
+                sub = _fc_bar_card(ax, "FCF", pts, money, color=GREEN, yoy_labels=True)
+                _fc_card(ax, "Free cash flow (quarterly)", sub)
+
+            cards.append(("Free cash flow (quarterly)", draw_fcf))
+            lines.append(
+                f"  {'FCF (quarter)':<34}{money(fcf[-1][1]):>10}  {fcf[-1][0]}"
+                "  [operating cash flow - capex, EDGAR]"
+            )
+        else:
+            omitted.append("FCF bars (cash-flow quarters too thin)")
+    elif is_bank:
+        omitted.append("FCF (not meaningful for a bank balance sheet)")
+    else:
+        omitted.append("FCF bars (operating cash flow / capex not tagged)")
+
+    # 10. Shares outstanding (diluted weighted average, quarterly).
+    if len(s.get("shares_diluted", [])) >= 8:
+        sh_pts = s["shares_diluted"][-40:]
+
+        def draw_shares(ax, pts=sh_pts):
+            sub = _fc_line_card(
+                ax, "Shares", pts, lambda v: _fmt_compact(v), color=MUTED, fill=False
+            )
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _fmt_compact(v)))
+            _fc_card(ax, "Diluted shares outstanding", sub)
+
+        cards.append(("Diluted shares outstanding", draw_shares))
+        first, last = sh_pts[0][1], sh_pts[-1][1]
+        lines.append(
+            f"  {'Diluted shares':<34}{_fmt_compact(last):>10}  "
+            f"({(last / first - 1) * 100:+.1f}% vs {sh_pts[0][0].year})  [EDGAR]"
+        )
+    else:
+        omitted.append("Shares outstanding (history too thin)")
+
+    # 11. Dividend yield history.
+    if len(val["div_yield"]) >= 12:
+
+        def draw_yield(ax, pts=val["div_yield"]):
+            sub = _fc_line_card(ax, "Yield", pts, pct, color=GREEN)
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}%"))
+            _fc_card(ax, "Dividend yield (TTM dividends / price)", sub)
+
+        cards.append(("Dividend yield", draw_yield))
+        lines.append(
+            f"  {'Dividend yield':<34}{val['div_yield'][-1][1]:>10.2f}%"
+            "  [TTM dividends per share / price, yfinance]"
+        )
+    else:
+        omitted.append("Dividend yield (no dividend history)")
+
+    # 12. Book value + tangible book value per share.
+    bvps, tbvps = [], []
+    for end, eq in s.get("equity", []):
+        sh = _fc_asof(s.get("shares_diluted", []), end)
+        if not sh:
+            continue
+        bvps.append((end, eq / sh))
+        gw = _fc_asof(s.get("goodwill", []), end) or 0
+        intang = _fc_asof(s.get("intangibles", []), end) or 0
+        if gw or intang:
+            tbvps.append((end, (eq - gw - intang) / sh))
+    bvps, tbvps = bvps[-40:], tbvps[-40:]
+    if len(bvps) >= 8:
+
+        def draw_bv(ax, bvps=bvps, tbvps=tbvps):
+            x = list(range(len(bvps)))
+            ax.plot(x, [v for _, v in bvps], color=BLUE, linewidth=1.8, label="Book")
+            sub = f"Book ${bvps[-1][1]:,.2f}"
+            if len(tbvps) >= 8:
+                # Align tangible points onto the book-value x axis by date.
+                pos = {d: i for i, (d, _) in enumerate(bvps)}
+                tx = [pos[d] for d, _ in tbvps if d in pos]
+                ty = [v for d, v in tbvps if d in pos]
+                ax.plot(tx, ty, color=ORANGE, linewidth=1.8, label="Tangible")
+                sub += f"  |  Tangible ${tbvps[-1][1]:,.2f}"
+                ax.legend(
+                    loc="best",
+                    facecolor="#0A0A0A",
+                    edgecolor=GRAY,
+                    labelcolor=WHITE,
+                    fontsize=8,
+                )
+            _fc_date_ticks(ax, [d for d, _ in bvps])
+            _fc_card(ax, "Book value per share", sub)
+
+        cards.append(("Book value per share", draw_bv))
+        lines.append(
+            f"  {'Book value / share':<34}${bvps[-1][1]:>9,.2f}"
+            + (f"  tangible ${tbvps[-1][1]:,.2f}" if tbvps else "")
+            + "  [equity / diluted shares approx, EDGAR]"
+        )
+    else:
+        omitted.append("Book value per share (equity history too thin)")
+
+    cards = cards[:12]
+    if not cards:
+        raise ValueError("no Fiscal-style charts could be built from available data")
+    cols = 3
+    rows = (len(cards) + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(16, 3.1 * rows + 0.9), dpi=110)
+    axes = list(axes.flat) if hasattr(axes, "flat") else [axes]
+    for ax, (_title, draw) in zip(axes, cards):
+        draw(ax)
+    for ax in axes[len(cards) :]:
+        ax.axis("off")
+    fig.suptitle(
+        f"{ticker} FC  --  Fiscal.ai-style charts"
+        "  (price: yfinance split-adj close; fundamentals: SEC EDGAR XBRL)",
+        color=YELLOW,
+        fontsize=13,
+        x=0.01,
+        ha="left",
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.97])
+    fig.savefig(out_path, facecolor="black")
+    plt.close(fig)
+    if omitted:
+        lines.append("  Omitted (no reliable data — not invented):")
+        lines.extend(f"  - {o}" for o in omitted)
+    return out_path, lines
+
+
 # ---------------------------------------------------------------- backtest
 # Engine untouched: 0.1% fee + 0.1% slippage, next-bar fills, last 30%
 # out-of-sample. See backtest_sma() docstring.
@@ -2090,6 +2883,12 @@ HELP_TEXT = """COMMANDS  (case-insensitive, type in the top command line, Enter 
                            MAPC, take rate; AMZN AWS/ads; META Reality Labs;
                            NVDA Data Center/Gaming; GOOG YouTube/Cloud;
                            AVGO segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
+  <TICKER> FC              Fiscal.ai-style charts: drawdown from all-time
+                           high, historical trailing P/E (+ current forward
+                           P/E), P/S, P/B, EV/EBITDA (ROE for banks),
+                           quarterly revenue/EPS/FCF bars with YoY labels,
+                           margins, share count, dividend yield, book value
+                           per share. yfinance price + SEC EDGAR XBRL.
   <TICKER> DES             company description, market data, short interest
                            (Nasdaq) + daily short volume (FINRA)
   <TICKER> FA              financials (annual income / balance / cash flow)
@@ -2179,7 +2978,7 @@ class TerminalApp(App):
         from textual.widgets import Input, RichLog, Static
 
         yield Input(
-            placeholder="  command:  NVDA GP  |  NVDA GF  |  NVDA KPI  |  NVDA CN  |  WEI  |  BT NVDA SMA 50 200  |  HELP",
+            placeholder="  command:  NVDA GP  |  NVDA GF  |  NVDA KPI  |  NVDA FC  |  NVDA CN  |  WEI  |  BT NVDA SMA 50 200  |  HELP",
             id="cmd",
         )
         yield Static("", id="ticker_header")
@@ -2369,6 +3168,8 @@ class TerminalApp(App):
             await self._cmd_fundamentals(ticker)
         elif fn == "KPI":
             await self._cmd_kpi(ticker)
+        elif fn in ("FC", "FISCAL"):
+            await self._cmd_fiscal(ticker)
         elif fn == "DES":
             self._hide_chart()
             await self._cmd_des(ticker)
@@ -2489,6 +3290,27 @@ class TerminalApp(App):
                 ["  Omitted (no data in SEC EDGAR XBRL / yfinance — not invented):"]
                 + [f"  - {o}" for o in omitted]
             )
+
+    async def _cmd_fiscal(self, ticker: str):
+        self._log(f"FC {ticker} -- Fiscal.ai-style charts (yfinance + SEC EDGAR XBRL)...")
+        data = await asyncio.to_thread(fetch_fiscal, ticker)
+        png = SCREENSHOTS_DIR / f"{ticker.lower()}-fc.png"
+        try:
+            SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+            _, lines = await asyncio.to_thread(render_fiscal_chart, ticker, data, png)
+            chart_ok = True
+        except Exception as e:
+            self._log(f"FC {ticker}: chart render failed ({e}); no ASCII fallback is used.")
+            chart_ok = False
+            lines = []
+        if chart_ok:
+            head = Text()
+            head.append(f"FC {ticker}", style=f"bold {YELLOW}")
+            head.append("  --  Fiscal.ai-style charts\n", style=WHITE)
+            self._log(head)
+            shown = self._show_chart(png)
+            self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
+            self._log_lines([f"FC {ticker} -- latest values"] + lines)
 
     async def _cmd_des(self, ticker: str):
         info = await asyncio.to_thread(fetch_description, ticker)
@@ -2635,6 +3457,7 @@ class TerminalApp(App):
                     ("GP", "Price chart with candles + technicals"),
                     ("GF", "Fundamentals graph"),
                     ("KPI", "Company-specific metrics"),
+                    ("FC", "Fiscal.ai-style charts"),
                     ("FA", "Financials: income / balance / cash flow"),
                     ("CN", "Company news, Bloomberg CN layout"),
                     ("ANR", "Get analyst recommendations & ratings"),

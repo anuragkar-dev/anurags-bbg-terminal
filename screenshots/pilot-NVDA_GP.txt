@@ -9,6 +9,12 @@ COMMANDS  (case-insensitive, type in the top command line, Enter to run)
                            MAPC, take rate; AMZN AWS/ads; META Reality Labs;
                            NVDA Data Center/Gaming; GOOG YouTube/Cloud;
                            AVGO segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
+  <TICKER> FC              Fiscal.ai-style charts: drawdown from all-time
+                           high, historical trailing P/E (+ current forward
+                           P/E), P/S, P/B, EV/EBITDA (ROE for banks),
+                           quarterly revenue/EPS/FCF bars with YoY labels,
+                           margins, share count, dividend yield, book value
+                           per share. yfinance price + SEC EDGAR XBRL.
   <TICKER> DES             company description, market data, short interest
                            (Nasdaq) + daily short volume (FINRA)
   <TICKER> FA              financials (annual income / balance / cash flow)
@@ -28,34 +34,34 @@ Default ticker: NVDA.  Examples: NVDA GP, NVDA GF, AAPL DES, BT NVDA SMA 50 200
 Loading WORLD panel (60s refresh)...
 
 > NVDA GP
-GP NVDA  --  126.42  chg -4.83%  [yfinance]  2025-12-10 to 2026-12-10
+GP NVDA  --  127.53  chg +1.56%  [yfinance]  2025-12-12 to 2026-12-11
 
 Chart PNG: 
 /home/hatch/workspace/bloomberg-terminal-publish/screenshots/nvda-gp.png
 TECHNICALS  (why each one matters, in one line)
-  SMA 20/50/200   147.68 / 186.92 / 200.53    -- price below all three: 
+  SMA 20/50/200   145.71 / 184.84 / 200.23    -- price below all three: 
 downtrend; the trend filter for every trade idea
-  50 vs 200       SMA50 below SMA200          -- death cross 9 sessions ago 
+  50 vs 200       SMA50 below SMA200          -- death cross 10 sessions ago 
 (2026-11-27): the long-trend regime just flipped
-  Dist to SMA200  -37.0%                      -- how stretched price is vs the 
+  Dist to SMA200  -36.3%                      -- how stretched price is vs the 
 long trend; far below = washed out
-  RSI(14)         31.3 (neutral)              -- momentum gauge; <30 oversold, 
+  RSI(14)         32.6 (neutral)              -- momentum gauge; <30 oversold, 
 >70 overbought, extremes mark turns
-  MACD daily      -15.12 / sig -14.76 (hist -0.36)-- daily momentum: histogram 
+  MACD daily      -15.17 / sig -14.85 (hist -0.32)-- daily momentum: histogram 
 >0 means momentum is building up
-  MACD weekly     -17.00 / sig -6.04 (hist -10.96)-- weekly trend check: daily 
+  MACD weekly     -16.91 / sig -6.03 (hist -10.88)-- weekly trend check: daily 
 signals only count if weekly agrees
-  Bollinger %B    0.08  (+3.4% vs lower band) -- %B near 0 = price riding the 
+  Bollinger %B    0.14  (+6.1% vs lower band) -- %B near 0 = price riding the 
 lower band, stretched down
-  Williams %R     -96 (oversold)              -- short-term washout gauge; under
+  Williams %R     -92 (oversold)              -- short-term washout gauge; under
 -80 = sellers exhausted
-  CCI(20)         -134 (oversold)             -- trend-exhaustion gauge; under 
+  CCI(20)         -122 (oversold)             -- trend-exhaustion gauge; under 
 -100 = stretched to the downside
-  52w high        -47.2% vs 239.24            -- drawdown from the high: how 
+  52w high        -46.7% vs 239.24            -- drawdown from the high: how 
 much has already been given back
-  1M / 3M return  -25.1% / -42.1%             -- short-term momentum: is the 
+  1M / 3M return  -26.6% / -39.5%             -- short-term momentum: is the 
 tape actually turning, or just bouncing
-  Rel volume      0.6x 20d avg                -- participation: a move on >1.5x 
+  Rel volume      0.7x 20d avg                -- participation: a move on >1.5x 
 volume is real, on thin volume it is noise
-  ATR(14)         8.3% of price               -- expected daily swing: size the 
+  ATR(14)         7.9% of price               -- expected daily swing: size the 
 position off this, not off vibes

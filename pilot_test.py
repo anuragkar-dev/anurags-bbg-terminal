@@ -25,6 +25,7 @@ Usage: .venv/bin/python pilot_test.py
 Outputs: screenshots/nvda-gp.svg, screenshots/nvda-gp.png,
 screenshots/nvda-gf.png, screenshots/uber-kpi.png,
 screenshots/nvda-kpi.png, screenshots/amzn-kpi.png,
+screenshots/nvda-fc.png, screenshots/cof-fc.png,
 screenshots/pilot-*.txt
 """
 
@@ -43,6 +44,8 @@ COMMANDS = [
     ("UBER KPI", 60, None),
     ("NVDA KPI", 45, None),
     ("AMZN KPI", 45, None),
+    ("NVDA FC", 60, None),
+    ("COF FC", 60, None),
     ("NVDA GF", 25, None),
     ("NVDA FA", 15, None),
     ("NVDA CN", 20, None),
@@ -147,6 +150,27 @@ async def main():
                 print(
                     f"[check] AMZN KPI advertising chart: {'Advertising services revenue' in text}"
                 )
+            if cmd == "NVDA FC":
+                png = Path("screenshots/nvda-fc.png")
+                print(
+                    f"[check] FC PNG exists: {png.exists()}  size: {png.stat().st_size if png.exists() else 0}"
+                )
+                print(f"[check] FC drawdown card: {'Drawdown from ATH' in text}")
+                print(
+                    f"[check] FC forward P/E current only: {'forward' in text and 'current only' in text}"
+                )
+                try:
+                    img = app.query_one("#chart_img")
+                    print(f"[check] chart widget mounted, image set: {img.image is not None}")
+                except Exception as e:
+                    print(f"[check] chart widget NOT mounted: {e}")
+            if cmd == "COF FC":
+                png = Path("screenshots/cof-fc.png")
+                print(
+                    f"[check] COF FC PNG exists: {png.exists()}  size: {png.stat().st_size if png.exists() else 0}"
+                )
+                print(f"[check] COF FC ROE card: {'ROE (TTM)' in text}")
+                print(f"[check] COF FC tangible book: {'tangible $' in text}")
             if cmd == "NVDA GF":
                 png = Path("screenshots/nvda-gf.png")
                 print(
