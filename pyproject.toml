@@ -12,9 +12,9 @@ license = { text = "MIT" }
 authors = [{ name = "Anurag Kar" }]
 # Runtime dependencies only: what main.py actually imports.
 # tzdata: ZoneInfo("America/New_York") on platforms without system
-# tzdata (e.g. Windows). idna is pinned to the version verified
-# installed alongside ccxt (ccxt declares idna==3.18; 3.21 is what
-# was installed and ran -- see README known limitations).
+# tzdata (e.g. Windows). idna is not pinned directly: ccxt
+# declares idna==3.18, and pinning a different idna makes a
+# fresh install unresolvable (broke CI on 2026-12-12).
 dependencies = [
     "textual==8.2.8",
     "textual-image==0.14.4",
@@ -26,7 +26,6 @@ dependencies = [
     "ccxt==4.5.97",
     "rich==14.3.4",
     "tzdata==2026.6",
-    "idna==3.21",
 ]
 
 [project.optional-dependencies]

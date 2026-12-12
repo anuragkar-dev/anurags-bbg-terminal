@@ -441,11 +441,11 @@ flaky by design in push CI. Action references are version tags
    `textual-dev` only in the `serve` extra.
 4. **ccxt/Binance is geo-blocked** on the build VM, so crypto prices come from
    yfinance, not Binance. The ccxt code path is still there and is tried first.
-5. **Dependency conflict (cosmetic):** `ccxt 4.5.97 requires idna==3.18, but
-   you have idna 3.21`. ccxt imports fine; `idna==3.21` (the version
-   verified installed) is now pinned explicitly. `tzdata` is also
-   pinned so `ZoneInfo("America/New_York")` works on platforms
-   without system tzdata.
+5. **idna comes from ccxt:** `ccxt 4.5.97` declares `idna==3.18`, so
+   idna is not pinned directly in `requirements.txt`/`pyproject.toml`;
+   pinning a different idna makes a fresh install unresolvable.
+   `tzdata` is pinned so `ZoneInfo("America/New_York")` works on
+   platforms without system tzdata.
 6. **Market-open check is holiday-agnostic** by design (no holiday calendar
    is bundled); it only checks weekday + 09:30–16:00 ET.
 7. **Yahoo can 429/time out intermittently** on a shared egress IP. The
