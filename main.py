@@ -66,6 +66,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -89,8 +90,39 @@ except Exception:  # pragma: no cover - yfinance is a hard requirement
 
 try:
     from textual_image.widget import HalfcellImage
+    from textual_image.widget import Image as _AutoImage
+
+    # Full-resolution graphics only when the terminal itself reported
+    # Sixel/TGP support in textual-image's probe (cached at import,
+    # before Textual owns stdin). The auto widget alone is NOT safe:
+    # with stdout not a TTY (textual serve, headless pilot) it falls
+    # back to unicode blocks, so those paths keep HalfcellImage.
+    # BBG_CHART_IMAGE=halfcell forces half-cells; =auto forces the
+    # auto widget (only sensible on a graphics-capable TTY).
+    _chart_env = os.environ.get("BBG_CHART_IMAGE", "").strip().lower()
+    if _chart_env == "auto":
+        ChartImage = _AutoImage
+        CHART_RENDER_MODE = "auto (forced)"
+    elif _chart_env == "halfcell":
+        ChartImage = HalfcellImage
+        CHART_RENDER_MODE = "halfcell (forced)"
+    else:
+        ChartImage = HalfcellImage
+        CHART_RENDER_MODE = "halfcell"
+        if sys.__stdout__ is not None and sys.__stdout__.isatty():
+            try:
+                from textual_image._terminal import probe_terminal
+
+                _caps = probe_terminal()
+                if _caps.sixel or _caps.tgp:
+                    ChartImage = _AutoImage
+                    CHART_RENDER_MODE = "sixel" if _caps.sixel else "tgp"
+            except Exception:
+                pass  # probe failure: half-cells render everywhere
 except Exception:  # pragma: no cover - chart PNG still saved + path printed
     HalfcellImage = None
+    ChartImage = None
+    CHART_RENDER_MODE = "none"
 
 # ---------------------------------------------------------------- palette
 BLACK = "#000000"
@@ -1226,7 +1258,7 @@ def _mpl_style():
 
 
 @_render_locked
-def render_gp_chart(ticker: str, df: pd.DataFrame, out_path: Path) -> Path:
+def render_gp_chart(ticker: str, df: pd.DataFrame, out_path: Path, tui: bool = False) -> Path:
     """Candlestick chart: last 60 sessions, green/red candles with wicks,
     volume bars, SMA20/50/200 overlays, grid, dark background."""
     import matplotlib.pyplot as plt
@@ -1238,15 +1270,22 @@ def render_gp_chart(ticker: str, df: pd.DataFrame, out_path: Path) -> Path:
     sma50 = close.rolling(50).mean().tail(60)
     sma200 = close.rolling(200).mean().tail(60)
 
+    # tui=True renders the half-cell display variant: smaller figure
+    # with much larger relative fonts, no baked title/legend (the
+    # native caption above the chart carries those, always sharp).
     fig, (ax, axv) = plt.subplots(
-        2, 1, figsize=(14, 6.6), dpi=100, gridspec_kw={"height_ratios": [3, 1], "hspace": 0.08}
+        2,
+        1,
+        figsize=(13, 4.0) if tui else (14, 6.6),
+        dpi=100,
+        gridspec_kw={"height_ratios": [3, 1], "hspace": 0.08},
     )
     x = list(range(len(d)))
     width = 0.7
     for i, (_, r) in enumerate(d.iterrows()):
         up = r["Close"] >= r["Open"]
         color = GREEN if up else RED
-        ax.plot([i, i], [r["Low"], r["High"]], color=color, linewidth=1)
+        ax.plot([i, i], [r["Low"], r["High"]], color=color, linewidth=1.8 if tui else 1)
         ax.add_patch(
             plt.Rectangle(
                 (i - width / 2, min(r["Open"], r["Close"])),
@@ -1256,30 +1295,37 @@ def render_gp_chart(ticker: str, df: pd.DataFrame, out_path: Path) -> Path:
                 edgecolor=color,
             )
         )
-    ax.plot(x, sma20.values, color=YELLOW, linewidth=1, label="SMA20")
-    ax.plot(x, sma50.values, color=BLUE, linewidth=1, label="SMA50")
-    ax.plot(x, sma200.values, color=ORANGE, linewidth=1, label="SMA200")
+    _lw = 2.4 if tui else 1
+    ax.plot(x, sma20.values, color=YELLOW, linewidth=_lw, label="SMA20")
+    ax.plot(x, sma50.values, color=BLUE, linewidth=_lw, label="SMA50")
+    ax.plot(x, sma200.values, color=ORANGE, linewidth=_lw, label="SMA200")
     src = df.attrs.get("source", "yfinance")
-    ax.set_title(
-        f"{ticker}  --  daily candles {d.index[0].date()} to {d.index[-1].date()} "
-        f"({len(d)} sessions) [{src}]",
-        color=YELLOW,
-        loc="left",
-    )
+    if not tui:
+        ax.set_title(
+            f"{ticker}  --  daily candles {d.index[0].date()} to {d.index[-1].date()} "
+            f"({len(d)} sessions) [{src}]",
+            color=YELLOW,
+            loc="left",
+        )
+        ax.legend(loc="upper left", facecolor="black", edgecolor=GRAY, labelcolor=WHITE)
     ax.grid(True)
-    ax.legend(loc="upper left", facecolor="black", edgecolor=GRAY, labelcolor=WHITE)
     ax.set_xticks([])
-    ax.tick_params(axis="y", labelsize=8)
+    ax.tick_params(axis="y", labelsize=26 if tui else 8)
+    if tui:
+        from matplotlib.ticker import MaxNLocator
+
+        ax.yaxis.set_major_locator(MaxNLocator(5))
+        axv.yaxis.set_major_locator(MaxNLocator(3))
     for i, (_, r) in enumerate(d.iterrows()):
         color = GREEN if r["Close"] >= r["Open"] else RED
         axv.bar(i, r["Volume"], color=color, width=width, alpha=0.7)
-    axv.set_ylabel("Vol", fontsize=8)
+    axv.set_ylabel("" if tui else "Vol", fontsize=8)
     axv.grid(True)
-    axv.tick_params(axis="y", labelsize=8)
+    axv.tick_params(axis="y", labelsize=8, labelleft=not tui)
     dates = [idx.strftime("%m/%d") for idx in d.index]
-    step = max(1, len(d) // 8)
+    step = max(1, len(d) // (5 if tui else 8))
     axv.set_xticks(x[::step])
-    axv.set_xticklabels(dates[::step], fontsize=8)
+    axv.set_xticklabels(dates[::step], fontsize=24 if tui else 8)
     fig.savefig(out_path, facecolor="black")
     plt.close(fig)
     return out_path
@@ -1315,7 +1361,9 @@ def _gf_series(fin: pd.DataFrame | None, rows: dict[str, str]) -> pd.DataFrame:
 
 
 @_render_locked
-def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, list[str]]:
+def render_gf_chart(
+    ticker: str, fin_data: dict, out_path: Path, tui: bool = False
+) -> tuple[Path, list[str]]:
     """Fundamentals graph (Bloomberg GF): quarterly revenue + net income
     bars, EPS line, net margin line; annual if quarterly is unavailable.
     Returns (png_path, table_lines for the latest period)."""
@@ -1379,7 +1427,11 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
     x = list(range(len(q)))
 
     fig, (ax, ax2) = plt.subplots(
-        2, 1, figsize=(14, 6.6), dpi=100, gridspec_kw={"height_ratios": [3, 2], "hspace": 0.35}
+        2,
+        1,
+        figsize=(13, 4.2) if tui else (14, 6.6),
+        dpi=100,
+        gridspec_kw={"height_ratios": [3, 2], "hspace": 0.35},
     )
     w = 0.4
     ax.bar([i - w / 2 for i in x], q["revenue"] / 1e9, width=w, color=BLUE, label="Revenue ($B)")
@@ -1390,39 +1442,65 @@ def render_gf_chart(ticker: str, fin_data: dict, out_path: Path) -> tuple[Path, 
         color=GREEN,
         label="Net income ($B)",
     )
-    ax.set_title(
-        f"{ticker} GF  --  fundamentals, {period_label} {q.index[0].date()} to "
-        f"{q.index[-1].date()} [{fin_data.get('source', 'yfinance')}]",
-        color=YELLOW,
-        loc="left",
-    )
-    ax.set_ylabel("$B")
+    if not tui:
+        ax.set_title(
+            f"{ticker} GF  --  fundamentals, {period_label} {q.index[0].date()} to "
+            f"{q.index[-1].date()} [{fin_data.get('source', 'yfinance')}]",
+            color=YELLOW,
+            loc="left",
+        )
+        ax.legend(loc="upper left", facecolor="black", edgecolor=GRAY, labelcolor=WHITE)
+    ax.set_ylabel("" if tui else "$B", fontsize=10)
     ax.grid(True)
-    ax.legend(loc="upper left", facecolor="black", edgecolor=GRAY, labelcolor=WHITE)
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=8)
-    ax.tick_params(axis="y", labelsize=8)
-    ax2.plot(x, q["net_margin"].values, color=WHITE, marker="o", markersize=3, label="Net margin %")
+    ax.set_xticks(x[::2] if tui else x)
+    ax.set_xticklabels([lb[2:] for lb in labels[::2]] if tui else labels, fontsize=22 if tui else 8)
+    ax.tick_params(axis="y", labelsize=24 if tui else 8)
+    ax2.plot(
+        x,
+        q["net_margin"].values,
+        color=WHITE,
+        marker="o",
+        markersize=6 if tui else 3,
+        linewidth=2.6 if tui else 1.5,
+        label="Net margin %",
+    )
     if "gross_margin" in q.columns:
         ax2.plot(
             x,
             q["gross_margin"].values,
             color=ORANGE,
             marker="o",
-            markersize=3,
+            markersize=6 if tui else 3,
+            linewidth=2.6 if tui else 1.5,
             label="Gross margin %",
         )
-    ax2.set_ylabel("Margin %")
+    ax2.set_ylabel("" if tui else "Margin %", fontsize=10)
     ax2.grid(True)
-    ax2.legend(loc="upper left", facecolor="black", edgecolor=GRAY, labelcolor=WHITE)
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(labels, fontsize=8)
-    ax2.tick_params(axis="y", labelsize=8)
+    if not tui:
+        ax2.legend(loc="upper left", facecolor="black", edgecolor=GRAY, labelcolor=WHITE)
+    ax2.set_xticks(x[::2] if tui else x)
+    ax2.set_xticklabels(
+        [lb[2:] for lb in labels[::2]] if tui else labels, fontsize=22 if tui else 8
+    )
+    ax2.tick_params(axis="y", labelsize=22 if tui else 8)
+    if tui:
+        from matplotlib.ticker import MaxNLocator
+
+        ax.yaxis.set_major_locator(MaxNLocator(4))
+        ax2.yaxis.set_major_locator(MaxNLocator(4))
     if "eps" in q.columns and q["eps"].notna().any():
         ax3 = ax2.twinx()
-        ax3.plot(x, q["eps"].values, color=YELLOW, marker="s", markersize=3, label="Diluted EPS")
-        ax3.set_ylabel("EPS", color=YELLOW)
-        ax3.tick_params(axis="y", labelcolor=YELLOW, labelsize=8)
+        ax3.plot(
+            x,
+            q["eps"].values,
+            color=YELLOW,
+            marker="s",
+            markersize=6 if tui else 3,
+            linewidth=2.6 if tui else 1.5,
+            label="Diluted EPS",
+        )
+        ax3.set_ylabel("" if tui else "EPS", color=YELLOW, fontsize=10)
+        ax3.tick_params(axis="y", labelcolor=YELLOW, labelsize=20 if tui else 8)
     fig.savefig(out_path, facecolor="black")
     plt.close(fig)
 
@@ -2647,7 +2725,9 @@ def fetch_kpi(ticker: str) -> dict:
 
 
 @_render_locked
-def render_kpi_chart(ticker: str, series_list: list[dict], out_path: Path) -> Path:
+def render_kpi_chart(
+    ticker: str, series_list: list[dict], out_path: Path, tui: bool = False
+) -> Path:
     """One PNG, one small chart per KPI (max 6), plotted against
     actual period-end dates with breaks where quarters are missing
     (irregular points are never spaced equally)."""
@@ -2658,7 +2738,9 @@ def render_kpi_chart(ticker: str, series_list: list[dict], out_path: Path) -> Pa
     n = len(series_list)
     cols = 2 if n > 1 else 1
     rows = (n + cols - 1) // cols
-    fig, axes = plt.subplots(rows, cols, figsize=(14, 3.6 * rows + 0.8), dpi=100)
+    fig, axes = plt.subplots(
+        rows, cols, figsize=(10, 2.7 * rows + 0.3) if tui else (14, 3.6 * rows + 0.8), dpi=100
+    )
     axes = [axes] if n == 1 else list(axes.flat)
     for ax, s in zip(axes, series_list):
         pts = [(_dt.date.fromisoformat(str(e)[:10]), float(v)) for e, v in s["points"]]
@@ -2677,31 +2759,47 @@ def render_kpi_chart(ticker: str, series_list: list[dict], out_path: Path) -> Pa
         else:
             plot_x, plot_y = xs, ys
         color = BLUE if s["fmt"] == "money" else GREEN if s["fmt"] == "count" else YELLOW
-        ax.plot(plot_x, plot_y, color=color, marker="o", markersize=4, linewidth=1.5)
+        ax.plot(
+            plot_x,
+            plot_y,
+            color=color,
+            marker="o",
+            markersize=6 if tui else 4,
+            linewidth=2.6 if tui else 1.5,
+        )
         yoy = _kpi_yoy(pts, s["period"])
         title = f"{s['label']} — {_fmt_kpi_value(ys[-1], s['fmt'])}"
         title += f"  ({yoy:+.1f}% YoY)" if yoy is not None else "  (YoY n/a)"
         if str(pts[-1][0]) in (s.get("derived_points") or []):
             title += "  (latest derived Q4)"
-        ax.set_title(title, color=YELLOW, loc="left", fontsize=10)
         ax.grid(True)
-        step = max(1, len(pts) // 6)
-        ax.set_xticks(xs[::step])
-        ax.set_xticklabels([_kpi_period_label(e, s["period"]) for e in xs[::step]], fontsize=7)
-        ax.tick_params(axis="y", labelsize=8)
+        if tui:
+            # Half-cell resolution cannot carry baked text in a
+            # multi-panel grid (verified by downscale simulation):
+            # strip it; the native caption lists every panel in
+            # order with latest value, YoY and range.
+            ax.set_xticks([])
+            ax.set_yticks([])
+        else:
+            ax.set_title(title, color=YELLOW, loc="left", fontsize=10)
+            step = max(1, len(pts) // 6)
+            ax.set_xticks(xs[::step])
+            ax.set_xticklabels([_kpi_period_label(e, s["period"]) for e in xs[::step]], fontsize=7)
+            ax.tick_params(axis="y", labelsize=8)
         ax.yaxis.set_major_formatter(
             FuncFormatter(lambda v, _, fmt=s["fmt"]: _fmt_kpi_value(v, fmt))
         )
     for ax in axes[len(series_list) :]:
         ax.axis("off")
-    fig.suptitle(
-        f"{ticker} KPI  --  company-specific metrics (Qualtrim-style)",
-        color=YELLOW,
-        fontsize=12,
-        x=0.02,
-        ha="left",
-    )
-    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    if not tui:
+        fig.suptitle(
+            f"{ticker} KPI  --  company-specific metrics (Qualtrim-style)",
+            color=YELLOW,
+            fontsize=12,
+            x=0.02,
+            ha="left",
+        )
+    fig.tight_layout(rect=[0, 0, 1, 0.96] if not tui else [0, 0, 1, 1])
     fig.savefig(out_path, facecolor="black")
     plt.close(fig)
     return out_path
@@ -3372,11 +3470,30 @@ def _fc_valuation_series(data: dict) -> dict:
     return out
 
 
+_FC_TUI = False  # set by render_fiscal_chart under the render lock
+
+
 def _fc_card(ax, title: str, subtitle: str, sub_color: str = WHITE):
     """Fiscal.ai-style card header: title, big latest value, clean axes."""
     ax.set_facecolor("#0A0A0A")
+    if _FC_TUI:
+        # No baked text at half-cell resolution; native caption
+        # names the cards in order, log carries latest values.
+        for spine in ("top", "right", "left"):
+            ax.spines[spine].set_visible(False)
+        ax.spines["bottom"].set_color(GRAY)
+        ax.grid(True, axis="y", color=GRAY, alpha=0.35, linewidth=0.6)
+        ax.set_axisbelow(True)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        return
     ax.set_title(
-        title.replace("$", r"\$"), color=WHITE, loc="left", fontsize=11, fontweight="bold", pad=22
+        title.replace("$", r"\$"),
+        color=WHITE,
+        loc="left",
+        fontsize=16 if _FC_TUI else 11,
+        fontweight="bold",
+        pad=30 if _FC_TUI else 22,
     )
     ax.text(
         0,
@@ -3384,7 +3501,7 @@ def _fc_card(ax, title: str, subtitle: str, sub_color: str = WHITE):
         subtitle.replace("$", r"\$"),
         transform=ax.transAxes,
         color=sub_color,
-        fontsize=10,
+        fontsize=15 if _FC_TUI else 10,
         va="bottom",
         ha="left",
     )
@@ -3393,17 +3510,17 @@ def _fc_card(ax, title: str, subtitle: str, sub_color: str = WHITE):
     ax.spines["bottom"].set_color(GRAY)
     ax.grid(True, axis="y", color=GRAY, alpha=0.35, linewidth=0.6)
     ax.set_axisbelow(True)
-    ax.tick_params(axis="both", labelsize=8, colors=MUTED, length=0)
+    ax.tick_params(axis="both", labelsize=12 if _FC_TUI else 8, colors=MUTED, length=0)
 
 
 def _fc_date_ticks(ax, dates: list):
     """Ticks on a real date axis (points plot vs actual dates)."""
-    if not dates:
+    if not dates or _FC_TUI:
         return
-    step = max(1, len(dates) // 5)
+    step = max(1, len(dates) // (4 if _FC_TUI else 5))
     idx = list(range(0, len(dates), step))
     ax.set_xticks([dates[i] for i in idx])
-    ax.set_xticklabels([dates[i].strftime("%Y-%m") for i in idx], fontsize=7)
+    ax.set_xticklabels([dates[i].strftime("%Y-%m") for i in idx], fontsize=11 if _FC_TUI else 7)
 
 
 def _fc_line_card(ax, title, pts, fmt, color=BLUE, avg_line=False, fill=True):
@@ -3423,21 +3540,22 @@ def _fc_line_card(ax, title, pts, fmt, color=BLUE, avg_line=False, fill=True):
             plot_y.append(v)
     else:
         plot_x, plot_y = dates, vals
-    ax.plot(plot_x, plot_y, color=color, linewidth=1.8)
+    ax.plot(plot_x, plot_y, color=color, linewidth=2.8 if _FC_TUI else 1.8)
     if fill:
         ax.fill_between(plot_x, plot_y, min(vals), color=color, alpha=0.10)
     if avg_line and len(vals) >= 12:
         avg = sum(vals) / len(vals)
         ax.axhline(avg, color=MUTED, linewidth=1, linestyle="--")
-        ax.text(
-            dates[-1],
-            avg,
-            f" avg {fmt(avg)}",
-            color=MUTED,
-            fontsize=8,
-            va="bottom",
-            ha="right",
-        )
+        if not _FC_TUI:
+            ax.text(
+                dates[-1],
+                avg,
+                f" avg {fmt(avg)}",
+                color=MUTED,
+                fontsize=12 if _FC_TUI else 8,
+                va="bottom",
+                ha="right",
+            )
     _fc_date_ticks(ax, dates)
     return fmt(vals[-1])
 
@@ -3454,7 +3572,7 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
     bottom = min(vals) if vals else 0
     span = (top - bottom) or 1
     ax.set_ylim(bottom - span * 0.12, top + span * 0.22)
-    for i, (d, v) in enumerate(pts):
+    for i, (d, v) in enumerate(pts if not _FC_TUI else []):
         label = fmt(v)
         if yoy_labels:
             yoy = _kpi_yoy(pts[: i + 1], "quarterly")
@@ -3465,7 +3583,7 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
             v + span * 0.03 if v >= 0 else v - span * 0.03,
             label.replace("$", r"\$"),
             color=WHITE,
-            fontsize=7,
+            fontsize=11 if _FC_TUI else 7,
             ha="center",
             va="bottom" if v >= 0 else "top",
         )
@@ -3475,7 +3593,8 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
     step = max(1, len(dates) // 6)
     ax.set_xticks(dates[::step])
     ax.set_xticklabels(
-        [_kpi_period_label(dates[i], "quarterly") for i in range(0, len(dates), step)], fontsize=6
+        [_kpi_period_label(dates[i], "quarterly") for i in range(0, len(dates), step)],
+        fontsize=10 if _FC_TUI else 6,
     )
     yoy = _kpi_yoy(pts, "quarterly")
     sub = fmt(vals[-1])
@@ -3485,13 +3604,17 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
 
 
 @_render_locked
-def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, list[str]]:
+def render_fiscal_chart(
+    ticker: str, data: dict, out_path: Path, tui: bool = False
+) -> tuple[Path, list[str]]:
     """Fiscal.ai-style chart grid (max 12 cards). Returns
     (png_path, table_lines) where table_lines carry each card's latest
     value, source, and the omitted list."""
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter
 
+    global _FC_TUI
+    _FC_TUI = tui
     _mpl_style()
     # Valuation uses (end, value, filed) triples; cards use pairs.
     s = {name: [(p[0], p[1]) for p in pts] for name, pts in data["series"].items()}
@@ -3552,7 +3675,7 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         def draw_dd(ax, pts=pts, cur_dd=cur_dd, ath_price=ath_price, ath_date=ath_date):
             dates = [d for d, _ in pts]
             vals = [v for _, v in pts]
-            ax.plot(dates, vals, color=RED, linewidth=1.4)
+            ax.plot(dates, vals, color=RED, linewidth=2.6 if _FC_TUI else 1.4)
             ax.fill_between(dates, vals, 0, color=RED, alpha=0.22)
             ax.axhline(0, color=MUTED, linewidth=0.8)
             _fc_date_ticks(ax, dates)
@@ -3588,15 +3711,16 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
                 # Current-only marker at the latest date, never a
                 # line spanning trailing history.
                 ax.scatter([marker_date], [fwd_pe], color=GREEN, marker="D", s=45, zorder=5)
-                ax.text(
-                    marker_date,
-                    fwd_pe,
-                    f" fwd {fwd_pe:.1f}x (current)",
-                    color=GREEN,
-                    fontsize=8,
-                    va="bottom",
-                    ha="right",
-                )
+                if not _FC_TUI:
+                    ax.text(
+                        marker_date,
+                        fwd_pe,
+                        f" fwd {fwd_pe:.1f}x (current)",
+                        color=GREEN,
+                        fontsize=12 if _FC_TUI else 8,
+                        va="bottom",
+                        ha="right",
+                    )
                 sub += f"  |  {fwd_pe:.1f}x forward (current only)"
             _fc_card(ax, "Price / earnings (trailing)", sub)
 
@@ -3724,12 +3848,19 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
             subs = []
             for label, mp, color in margin_pts:
                 ax.plot(
-                    [d for d, _ in mp], [v for _, v in mp], color=color, linewidth=1.8, label=label
+                    [d for d, _ in mp],
+                    [v for _, v in mp],
+                    color=color,
+                    linewidth=2.8 if _FC_TUI else 1.8,
+                    label=label,
                 )
                 subs.append(f"{label} {mp[-1][1]:.1f}%")
             _fc_date_ticks(ax, [d for d, _ in margin_pts[-1][1]])
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
-            ax.legend(loc="best", facecolor="#0A0A0A", edgecolor=GRAY, labelcolor=WHITE, fontsize=8)
+            if not _FC_TUI:
+                ax.legend(
+                    loc="best", facecolor="#0A0A0A", edgecolor=GRAY, labelcolor=WHITE, fontsize=8
+                )
             _fc_card(ax, "Margins (quarterly)", "  |  ".join(subs))
 
         cards.append(("Margins", draw_margins))
@@ -3816,7 +3947,11 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
 
         def draw_bv(ax, bvps=bvps, tbvps=tbvps):
             ax.plot(
-                [d for d, _ in bvps], [v for _, v in bvps], color=BLUE, linewidth=1.8, label="Book"
+                [d for d, _ in bvps],
+                [v for _, v in bvps],
+                color=BLUE,
+                linewidth=2.8 if _FC_TUI else 1.8,
+                label="Book",
             )
             sub = f"Book ${bvps[-1][1]:,.2f}"
             if len(tbvps) >= 8:
@@ -3824,17 +3959,18 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
                     [d for d, _ in tbvps],
                     [v for _, v in tbvps],
                     color=ORANGE,
-                    linewidth=1.8,
+                    linewidth=2.8 if _FC_TUI else 1.8,
                     label="Tangible",
                 )
                 sub += f"  |  Tangible ${tbvps[-1][1]:,.2f}"
-                ax.legend(
-                    loc="best",
-                    facecolor="#0A0A0A",
-                    edgecolor=GRAY,
-                    labelcolor=WHITE,
-                    fontsize=8,
-                )
+                if not _FC_TUI:
+                    ax.legend(
+                        loc="best",
+                        facecolor="#0A0A0A",
+                        edgecolor=GRAY,
+                        labelcolor=WHITE,
+                        fontsize=8,
+                    )
             _fc_date_ticks(ax, [d for d, _ in bvps])
             _fc_card(ax, "Book value per share", sub)
 
@@ -3852,21 +3988,24 @@ def render_fiscal_chart(ticker: str, data: dict, out_path: Path) -> tuple[Path, 
         raise ValueError("no Fiscal-style charts could be built from available data")
     cols = 3
     rows = (len(cards) + cols - 1) // cols
-    fig, axes = plt.subplots(rows, cols, figsize=(16, 3.1 * rows + 0.9), dpi=110)
+    fig, axes = plt.subplots(
+        rows, cols, figsize=(13, 3.0 * rows + 0.4) if tui else (16, 3.1 * rows + 0.9), dpi=110
+    )
     axes = list(axes.flat) if hasattr(axes, "flat") else [axes]
     for ax, (_title, draw) in zip(axes, cards):
         draw(ax)
     for ax in axes[len(cards) :]:
         ax.axis("off")
-    fig.suptitle(
-        f"{ticker} FC  --  Fiscal.ai-style charts"
-        "  (price: yfinance split-adj close; fundamentals: SEC EDGAR XBRL)",
-        color=YELLOW,
-        fontsize=13,
-        x=0.01,
-        ha="left",
-    )
-    fig.tight_layout(rect=[0, 0, 1, 0.97])
+    if not tui:
+        fig.suptitle(
+            f"{ticker} FC  --  Fiscal.ai-style charts"
+            "  (price: yfinance split-adj close; fundamentals: SEC EDGAR XBRL)",
+            color=YELLOW,
+            fontsize=13,
+            x=0.01,
+            ha="left",
+        )
+    fig.tight_layout(rect=[0, 0, 1, 0.97] if not tui else [0, 0, 1, 1])
     fig.savefig(out_path, facecolor="black")
     plt.close(fig)
     if data.get("shares_note"):
@@ -4079,7 +4218,9 @@ Screen { background: black; color: #FFFFFF; }
 #cmd Input { background: black; color: #FFFFFF; border: none; }
 #ticker_header { dock: top; height: 1; background: black; display: none; }
 #world_panel { display: none; height: 16; border: solid #333333; background: black; padding: 0 1; }
-#chart_wrap { display: none; height: 28; border: solid #333333; background: black; }
+#chart_wrap { display: none; height: 32; border: solid #333333; background: black; }
+#chart_caption { height: auto; padding: 0 1; background: black; }
+#chart_img { height: 1fr; width: 1fr; }
 #body { height: 1fr; border: solid #333333; background: black; padding: 0 1; }
 #status { dock: bottom; height: 1; background: black; color: #FFFFFF; }
 Static { background: black; color: #FFFFFF; }
@@ -4213,10 +4354,14 @@ class TerminalApp(App):
         # One persistent image widget: reusing it (setting .image) instead
         # of remove+remount keeps the message pump idle-able. Removing and
         # remounting a HalfcellImage left the pilot's idle-wait timing out.
-        if HalfcellImage is not None:
-            yield Vertical(HalfcellImage(id="chart_img"), id="chart_wrap")
+        # The caption is native Textual text (always sharp): chart title,
+        # legend and key values live there, not only baked into the PNG.
+        if ChartImage is not None:
+            yield Vertical(
+                Static("", id="chart_caption"), ChartImage(id="chart_img"), id="chart_wrap"
+            )
         else:
-            yield Vertical(id="chart_wrap")
+            yield Vertical(Static("", id="chart_caption"), id="chart_wrap")
         yield RichLog(id="body", highlight=False, markup=False, wrap=True)
         yield Static("", id="status")
 
@@ -4366,16 +4511,20 @@ class TerminalApp(App):
             t.append(f"  {r['source']}\n", style=MUTED)
         self.query_one("#world_panel").update(t)
 
-    def _show_chart(self, png_path: Path):
-        """Display a rendered chart PNG in the TUI (half-cell image).
-        Superseded commands never show their chart."""
+    def _show_chart(self, png_path: Path, caption=None, rows: int = 32):
+        """Display a rendered chart PNG in the TUI. Superseded
+        commands never show their chart. `caption` is native text
+        (title/legend/key values) shown above the image; `rows` is
+        the desired panel height, capped so the log stays visible."""
         gen = _CMD_GEN.get()
         if gen is not None and gen != self._cmd_gen:
             return False
         wrap = self.query_one("#chart_wrap")
-        if HalfcellImage is not None:
+        if ChartImage is not None:
             try:
                 self.query_one("#chart_img").image = str(png_path)
+                self.query_one("#chart_caption").update(caption or "")
+                wrap.styles.height = max(18, min(rows, self.size.height - 14))
                 wrap.styles.display = "block"
                 return True
             except Exception as e:
@@ -4385,9 +4534,27 @@ class TerminalApp(App):
         wrap.styles.display = "none"
         return False
 
+    async def _show_rendered(self, png: Path, caption, rows: int, tui_render):
+        """Show the full-res PNG on graphics terminals; on half-cells
+        render and show the large-font TUI variant instead (the
+        printed Chart PNG path stays the full-res file)."""
+        display = png
+        if CHART_RENDER_MODE.startswith("halfcell"):
+            tui_png = png.with_name(png.stem + "-tui.png")
+            try:
+                await asyncio.to_thread(tui_render, tui_png)
+                display = tui_png
+            except Exception as e:
+                self._log(f"TUI chart variant failed ({e}); showing full-res PNG in panel.")
+        return self._show_chart(display, caption=caption, rows=rows)
+
     def _hide_chart(self):
         self.query_one("#chart_wrap").styles.display = "none"
-        if HalfcellImage is not None:
+        try:
+            self.query_one("#chart_caption").update("")
+        except Exception:
+            pass
+        if ChartImage is not None:
             try:
                 self.query_one("#chart_img").image = None
             except Exception:
@@ -4527,7 +4694,20 @@ class TerminalApp(App):
         )
         self._log(head)
         if chart_ok:
-            shown = self._show_chart(png)
+            cap = Text()
+            cap.append(f"{ticker} GP daily candles", style=f"bold {YELLOW}")
+            cap.append(
+                f"  {close.index[-60].date() if len(close) >= 60 else close.index[0].date()}"
+                f" to {close.index[-1].date()}  [{src}]\n",
+                style=WHITE,
+            )
+            cap.append("\u25a0 SMA20  ", style=YELLOW)
+            cap.append("\u25a0 SMA50  ", style=BLUE)
+            cap.append("\u25a0 SMA200  ", style=ORANGE)
+            cap.append(f"last {close.iloc[-1]:,.2f}  chg {_pct(chg)}", style=WHITE)
+            shown = await self._show_rendered(
+                png, cap, 32, lambda out: render_gp_chart(ticker, df, out, tui=True)
+            )
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
         if tech.get("error"):
             self._log("Technicals: " + tech["error"])
@@ -4558,7 +4738,19 @@ class TerminalApp(App):
             head.append(f"GF {ticker}", style=f"bold {YELLOW}")
             head.append(f"  --  fundamentals graph  [{data['source']}]\n", style=WHITE)
             self._log(head)
-            shown = self._show_chart(png)
+            cap = Text()
+            cap.append(f"{ticker} GF fundamentals", style=f"bold {YELLOW}")
+            cap.append(f"  [{data['source']}]\n", style=WHITE)
+            cap.append("\u25a0 Revenue  ", style=BLUE)
+            cap.append("\u25a0 Net income  ", style=GREEN)
+            cap.append("\u25a0 Net margin  ", style=WHITE)
+            cap.append("\u25a0 Gross margin  ", style=ORANGE)
+            cap.append("\u25a0 Diluted EPS", style=YELLOW)
+            if table:
+                cap.append("\n" + "   ".join(t.strip() for t in table[:3]), style=WHITE)
+            shown = await self._show_rendered(
+                png, cap, 32, lambda out: render_gf_chart(ticker, data, out, tui=True)
+            )
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
             self._log_lines(table)
 
@@ -4589,7 +4781,26 @@ class TerminalApp(App):
             )
         self._log(head)
         if chart_ok:
-            shown = self._show_chart(png)
+            cap = Text()
+            cap.append(f"{ticker} KPI company-specific metrics", style=f"bold {YELLOW}")
+            cap.append("  (panels left to right, top to bottom)", style=MUTED)
+            parts = []
+            for s_ in series:
+                pts_ = [(_dt.date.fromisoformat(e), v) for e, v in s_["points"]]
+                vals_ = [v for _, v in pts_]
+                yoy_ = _kpi_yoy(pts_, s_["period"])
+                yoy_s_ = f" ({yoy_:+.1f}% YoY)" if yoy_ is not None else ""
+                parts.append(
+                    f"{s_['label']} {_fmt_kpi_value(vals_[-1], s_['fmt'])}{yoy_s_}"
+                    f" [range {_fmt_kpi_value(min(vals_), s_['fmt'])}"
+                    f" to {_fmt_kpi_value(max(vals_), s_['fmt'])},"
+                    f" {pts_[0][0]} to {pts_[-1][0]}]"
+                )
+            cap.append("\n" + "  |  ".join(parts), style=WHITE)
+            kpi_rows = 24 + 6 * ((len(series) + 1) // 2)
+            shown = await self._show_rendered(
+                png, cap, kpi_rows, lambda out: render_kpi_chart(ticker, series, out, tui=True)
+            )
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
         lines = [f"KPI {ticker} -- latest values"]
         for s in series:
@@ -4631,7 +4842,26 @@ class TerminalApp(App):
             head.append(f"FC {ticker}", style=f"bold {YELLOW}")
             head.append("  --  Fiscal.ai-style charts\n", style=WHITE)
             self._log(head)
-            shown = self._show_chart(png)
+            cap = Text()
+            cap.append(f"{ticker} FC Fiscal.ai-style charts", style=f"bold {YELLOW}")
+            cap.append(
+                "  price: yfinance split-adj close; fundamentals: SEC EDGAR XBRL"
+                "  |  latest values in log below",
+                style=WHITE,
+            )
+            card_names = [
+                ln[:34].strip()
+                for ln in lines
+                if ln.startswith("  ") and not ln.startswith("   ") and "Note:" not in ln
+            ]
+            if card_names:
+                cap.append(
+                    "\ncards left to right, top to bottom: " + "  |  ".join(card_names),
+                    style=WHITE,
+                )
+            shown = await self._show_rendered(
+                png, cap, 42, lambda out: render_fiscal_chart(ticker, data, out, tui=True)
+            )
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
             self._log_lines([f"FC {ticker} -- latest values"] + lines)
 

@@ -300,17 +300,27 @@ yfinance largest-items.
 
 Textual 8.2.8 has no image widget, so charts are drawn with matplotlib
 (candles drawn by hand — `mplfinance` has no installable distribution on
-this VM) and displayed with `textual-image` 0.14.4's `HalfcellImage`.
-Half-cells were chosen deliberately: the auto `Image` widget falls back
-to unicode rendering when stdout is not a TTY (which is exactly the case
-under `textual serve` and in the headless pilot), and unicode blocks as a
-graph is what the user rejected. Half-cells are colored block characters,
-so they render in any terminal and in the browser, at the widget's cell
-resolution (about 118×56 px at the default chart height). The full-res
-PNG (1400×660) is always saved and its path printed, so the real chart is
-one click away. One persistent image widget is reused across GP/GF calls:
-removing and remounting a `HalfcellImage` left the pilot's idle-wait
-timing out (see TEST_LOG.md).
+this VM) and displayed with `textual-image` 0.14.4. On a real terminal
+that reports Sixel or Kitty-graphics (TGP) support in textual-image's
+probe, the auto `Image` widget shows the full-resolution PNG. Everywhere
+else — plain terminals, `textual serve` in the browser, the headless
+pilot — it uses `HalfcellImage`: the auto widget falls back to unicode
+rendering when stdout is not a TTY, and unicode blocks as a graph is
+what the user rejected. `BBG_CHART_IMAGE=halfcell|auto` forces a mode.
+
+Half-cell resolution is cell-bound (roughly one pixel per column, two
+per row), so text baked into a full-res PNG is crushed to illegibility
+in the panel. Two fixes (Dec 17, 2026): (1) a native Textual caption
+above the chart carries the title, legend and key values in sharp text
+(KPI/FC captions name every panel/card in order with latest values);
+(2) half-cell mode displays a dedicated TUI render (`*-tui.png`) with
+much larger relative axis fonts and thicker lines for GP/GF, and no
+baked text at all for the multi-panel KPI/FC grids, where no font size
+survives the downscale. The full-res PNG is always saved and its path
+printed. Chart panel height adapts per command (GP/GF 32 rows, KPI by
+panel rows, FC 42, capped so the log stays visible). One persistent
+image widget is reused across chart calls: removing and remounting it
+left the pilot's idle-wait timing out (see TEST_LOG.md).
 
 ## Technicals — only what Anurag uses
 
@@ -429,10 +439,11 @@ flaky by design in push CI. Action references are version tags
    SVG. No SVG→PNG converter (rsvg, ImageMagick, cairosvg, inkscape)
    was installed on the build VM. The charts themselves are real
    PNGs under `screenshots/` with unique per-render filenames.
-2. **In-TUI chart resolution is cell-bound.** The half-cell image renders at
-   roughly the widget's cell size (about 118×56 px at the default chart
-   height), so candles are chunky in the terminal. The saved PNG is
-   full-res (1400×660) and its path is always printed.
+2. **In-TUI chart resolution is cell-bound on half-cells** (browser serve
+   and plain terminals): shapes are chunky and KPI/FC panels carry no
+   baked text — the native caption above the chart names panels in
+   order with values, and the saved PNG is full-res with its path
+   printed. A Sixel/TGP terminal shows the full-res PNG directly.
 3. **OpenBB is not the data path and not a runtime dependency.** It was
    installed during the original build (`openbb==5.0.0`, which
    downgraded `rich` 15.0.0 → 14.3.4) but the app uses yfinance

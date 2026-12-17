@@ -564,3 +564,32 @@ the pilot now reads the RichLog strips (`log.lines[i].text`) and uses
 4. FRED key not set — ECO reports that, no invented calendar.
 5. OpenBB installed but not used as the data path (yfinance direct is the verified path); documented in README.
 6. Screenshot is SVG, not PNG — no SVG→PNG converter on this VM.
+
+## Chart readability fix (Dec 17, 2026)
+
+Flagged from a live AVGO KPI screenshot: command/status bars sharp,
+chart panel pixelated, all baked titles/axis labels/legends unreadable
+(1400px PNG downscaled to ~210x56 half-cell pixels).
+
+Changes in `main.py`: (1) widget selection — auto `Image` (Sixel/TGP
+full-res) only when stdout is a TTY and textual-image's cached probe
+reports graphics support; half-cells otherwise (serve/pilot never hit
+the unicode fallback); `BBG_CHART_IMAGE=halfcell|auto` override.
+(2) Native caption Static above the chart: title, colored legend, key
+values; KPI caption lists panels in order with latest/YoY/range, FC
+caption names cards in order. (3) Half-cell display renders a TUI
+variant (`*-tui.png`): GP/GF huge axis fonts (22-26pt), thicker lines,
+no baked title/legend; KPI/FC no baked text at all. Downscale
+simulation (210 cols) verified enlarged KPI/FC text still illegible,
+hence stripping; GP axis numbers legible in simulation. (4) Panel
+height per command (GP/GF 32, KPI by rows, FC 42, capped at screen-14).
+One persistent image widget kept.
+
+Verified: offline tests 50/50; ruff check + format clean; pilot at
+210x57 ran NVDA KPI -> AVGO GP -> AVGO GF, then AVGO GP + NVDA FC,
+captions rendered, `-tui.png` shown, no idle-wait hang; SVG
+screenshots inspected (caption sharp; half-block glyphs show as tofu
+only in the SVG converter's font, not in a real terminal). Full live
+pilot not re-run. Remaining limit: half-cell shapes stay chunky and
+KPI/FC axis scales live in the caption/log, not on the panels; full
+detail is the printed full-res PNG or a Sixel/TGP terminal.
