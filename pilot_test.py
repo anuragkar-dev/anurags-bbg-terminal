@@ -105,6 +105,11 @@ def check_chart(app, segment: str, ticker: str, kind: str, before: set, label: s
     check(
         f"{label} PNG non-trivial size", png.stat().st_size > 10_000, f"{png.stat().st_size} bytes"
     )
+    if kind == "kpi":
+        # KPI renders native text panels in the TUI (half-cell image
+        # panels were unreadable); PNG above is the full-res file.
+        check(f"{label} text panels rendered", "\u2588" in segment and "max " in segment)
+        return
     try:
         img = app.query_one("#chart_img")
         check(f"{label} chart widget mounted with image", img.image is not None)
