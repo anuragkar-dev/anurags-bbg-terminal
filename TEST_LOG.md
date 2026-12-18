@@ -636,3 +636,42 @@ COST, DLO; META gains capex and SBC specs. Deferred: UBER
 insurance reserve build deduction in adj FCF (custom XBRL tag
 not in companyfacts; warning line printed, reserves KPI exists).
 Tests 52/52, Ruff clean.
+
+## UBER insurance build in adj FCF + NOW SBC % of revenue (Dec 18, 2026)
+
+Both items deferred in the entry above are done. UBER: the
+cash-flow tag is `uber:IncreaseDecreaseInInsuranceReserve`
+(extension concept, filing inline XBRL only). Verified live
+against EDGAR Dec 18, 2026: FY2025 $2.660B, 9M 2025 $2.079B,
+9M 2026 $1.253B, so TTM through Q3 2026 is $1.834B. The tag is
+cumulative (Q1/H1/9M in 10-Qs, annual in 10-Ks); quarters are
+derived by differencing YTD chains, earliest filing wins per
+period for point-in-time valuation. Adj FCF quarterly card and
+Adj FCF yield now deduct SBC and the insurance build for UBER;
+quarters/TTMs without a matching insurance point are omitted,
+never shown partly adjusted, and the overstated-yield warning
+prints only when the series does not resolve. Live check:
+TTM to 2026-09-30 OCF $10.735B, capex $0.314B, SBC $2.065B,
+insurance build $1.834B; adj FCF $8.356B before the insurance
+deduction, $6.522B after; Adj FCF yield 5.3%.
+
+NOW: SBC % of revenue added to the KPI pack. Numerator is SBC
+expense allocated by function (dimensioned
+`ShareBasedCompensation` filing facts, summed per period), not
+the dimension-free cash-flow addback, which runs lower. Live
+check: Q1 2026 $558M / $3,770M = 14.8%, Q2 2026 $655M /
+$3,987M = 16.4%, Q3 2026 $633M / $4,106M = 15.4%. The addback
+basis would read 14.5% / 16.4% / 15.3% ($547M / $652M / $630M).
+Q4 points derived as FY minus 9M and labelled derived.
+
+Cache schema v6 (UBER fundamentals gain insurance_reserve_build,
+NOW KPI gains the derived series; older caches would serve the
+overstated yield). Offline tests 60/60 (8 new), Ruff check and
+format clean. Pushed with the deprecated-alias cleanup below.
+
+Deprecated cleanup Dec 18, 2026: FC/FUND/METRICS command aliases
+removed (KPI, KPI METRICS, VAL remain), dead _cmd_fiscal removed,
+legacy anurag-terminal entry point removed, HELP/README updated.
+GAAP vintage footnote limited to periods within 5 years of the
+latest period, percent capped at 200, sign flips skipped, so
+ancient restatements (2012, -2050%) no longer print.

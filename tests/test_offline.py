@@ -762,6 +762,20 @@ class AnomalyTests(unittest.TestCase):
         self.assertIn("restated +12.0%", note)
         self.assertIn("no cash impact", note)
         self.assertEqual(main._vintage_change_note(rows[:1]), "")
+        # Ancient restatement outside the 5y displayed window: noise.
+        old_rows = rows + [
+            {"start": "2012-07-01", "end": "2012-09-30", "val": 10, "filed": "2012-10-25"},
+            {"start": "2012-07-01", "end": "2012-09-30", "val": -195, "filed": "2013-10-25"},
+        ]
+        self.assertIn("restated +12.0%", main._vintage_change_note(old_rows))
+
+    def test_text_panel_titles_and_scale(self):
+        pts = [(dt.date(2025, 3, 31), 1e9), (dt.date(2025, 6, 30), 2e9)]
+        lines = main._text_panel("Revenue", pts, lambda v: f"${v / 1e9:.1f}B")
+        self.assertIn("Revenue  $2.0B", lines[0])
+        self.assertIn("max $2.0B", lines[0])
+        self.assertIn("2025-03-31 to 2025-06-30", lines[-1])
+        self.assertTrue(any("\u2588" in ln for ln in lines))
 
     def test_anomaly_lines_impairment_and_tax(self):
         ends = [
@@ -779,6 +793,208 @@ class AnomalyTests(unittest.TestCase):
         lines = main._anomaly_lines("TEST", s)
         self.assertTrue(any("Impairment" in ln for ln in lines))
         self.assertTrue(any("tax" in ln for ln in lines))
+
+
+class InsuranceBuildTests(unittest.TestCase):
+    def _fact(self, start, end, value, members=(), unit="USD"):
+        return {
+            "name": main._UBER_INSURANCE_BUILD_CONCEPT,
+            "start": start,
+            "end": end,
+            "members": frozenset(members),
+            "value": value,
+            "unit": unit,
+        }
+
+    def test_cumulative_rows_exclude_dimensioned_and_conflicts(self):
+        d = dt.date
+        facts = [
+            self._fact(d(2026, 1, 1), d(2026, 9, 30), 1253e6),
+            self._fact(d(2026, 1, 1), d(2026, 9, 30), 1253e6),  # duplicate table
+            self._fact(
+                d(2026, 1, 1),
+                d(2026, 9, 30),
+                999e6,
+                members=(("x:Axis", "x:SubtotalMember"),),
+            ),
+            self._fact(d(2026, 1, 1), d(2026, 6, 30), 830e6, unit="shares"),
+            self._fact(d(2025, 1, 1), d(2025, 12, 31), 2660e6),
+            self._fact(d(2025, 1, 1), d(2025, 12, 31), 2600e6),  # conflict
+        ]
+        rows = main._cumulative_rows_from_facts(
+            facts, main._UBER_INSURANCE_BUILD_CONCEPT, "2026-11-04"
+        )
+        self.assertEqual(rows, {(d(2026, 1, 1), d(2026, 9, 30)): (1253e6, "2026-11-04")})
+
+    def test_ytd_chain_derives_quarters_and_ttm_benchmark(self):
+        # Live UBER values verified Dec 18, 2026: FY2025 $2.660B,
+        # 9M 2025 $2.079B, 9M 2026 $1.253B, TTM Q3 2026 $1.834B.
+        d = dt.date
+        raw = [
+            (d(2025, 1, 1), d(2025, 3, 31), 675e6, "2025-05-07"),
+            (d(2025, 1, 1), d(2025, 6, 30), 1487e6, "2025-08-06"),
+            (d(2025, 1, 1), d(2025, 9, 30), 2079e6, "2025-11-04"),
+            (d(2025, 1, 1), d(2025, 12, 31), 2660e6, "2026-02-13"),
+            (d(2026, 1, 1), d(2026, 3, 31), 443e6, "2026-05-06"),
+            (d(2026, 1, 1), d(2026, 6, 30), 830e6, "2026-08-05"),
+            (d(2026, 1, 1), d(2026, 9, 30), 1253e6, "2026-11-04"),
+        ]
+        rows = [{"start": s, "end": e, "val": v, "filed": f} for s, e, v, f in raw]
+        quarterly = main._fc_quarterly(rows)
+        by_end = {e: v for e, v, _f in quarterly}
+        self.assertEqual(by_end[d(2025, 12, 31)], 581e6)  # FY minus 9M
+        self.assertEqual(by_end[d(2026, 6, 30)], 387e6)  # H1 minus Q1
+        self.assertEqual(by_end[d(2026, 9, 30)], 423e6)  # 9M minus H1
+        ttm = main._fc_ttm(quarterly)
+        self.assertEqual(ttm[-1][0], d(2026, 9, 30))
+        self.assertEqual(ttm[-1][1], 1834e6)
+        self.assertEqual(ttm[-1][2], d(2026, 11, 4))  # knowable at Q3 filing
+
+    def _fc_data(self, with_insurance=True, insurance_quarters=20):
+        d = dt.date
+        quarters = [d(2021, 3, 31) + dt.timedelta(days=91 * i) for i in range(20)]
+        filed = [q + dt.timedelta(days=30) for q in quarters]
+
+        def qtr(val, n=20):
+            return [(q, val, f) for q, f in zip(quarters[:n], filed[:n])]
+
+        series = {
+            "revenue": qtr(100e9),
+            "net_income": qtr(25e9),
+            "operating_income": qtr(30e9),
+            "da": qtr(1e9),
+            "eps": qtr(1.0),
+            "shares_diluted": qtr(10e9),
+            "equity": qtr(200e9),
+            "cash": qtr(30e9),
+            "debt_noncurrent": qtr(30e9),
+            "debt_current": qtr(1e9),
+            "ocf": qtr(10e9),
+            "capex": qtr(1e9),
+            "sbc": qtr(2e9),
+            "gross_profit": qtr(70e9),
+        }
+        if with_insurance:
+            series["insurance_reserve_build"] = qtr(1e9, insurance_quarters)
+        idx = pd.bdate_range("2021-01-04", "2026-12-10")
+        price = pd.DataFrame({"Close": [100.0] * len(idx)}, index=idx)
+        price.attrs["source"] = "synthetic"
+        return {
+            "ticker": "UBER",
+            "series": series,
+            "concepts": {"revenue": "Revenues"},
+            "price": price,
+            "price_source": "synthetic",
+            "info": {"industry": "Application Software"},
+            "dividends": [],
+            "sec_info": {"sic": "7372"},
+            "partial": False,
+            "shares_note": None,
+        }
+
+    def test_adj_fcf_yield_deducts_insurance_build(self):
+        # TTM adj FCF with insurance: 4 x (10 - 1 - 2 - 1) = $24B
+        # on $1T market cap = 2.4%. Without the series: 2.8%.
+        val = main._fc_valuation_series(self._fc_data(with_insurance=True))
+        self.assertAlmostEqual(val["adj_fcf_yield"][-1][1], 2.4)
+        val = main._fc_valuation_series(self._fc_data(with_insurance=False))
+        self.assertAlmostEqual(val["adj_fcf_yield"][-1][1], 2.8)
+
+    def test_adj_fcf_yield_omitted_when_insurance_ttm_missing(self):
+        # Insurance series present but stale: later TTMs have no
+        # matching insurance point and must not print unadjusted.
+        val = main._fc_valuation_series(self._fc_data(insurance_quarters=8))
+        self.assertTrue(val["adj_fcf_yield"])
+        self.assertLess(val["adj_fcf_yield"][-1][0], dt.date(2024, 1, 1))
+
+    def test_render_labels_deduction_and_drops_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, lines = main.render_fiscal_chart(
+                "UBER", self._fc_data(with_insurance=True), Path(tmp) / "uber.png"
+            )
+        text = "\n".join(lines)
+        self.assertIn("OCF - capex - SBC - insurance reserve build", text)
+        self.assertIn("deducts insurance reserve build", text)
+        self.assertNotIn("overstated", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, lines = main.render_fiscal_chart(
+                "UBER", self._fc_data(with_insurance=False), Path(tmp) / "uber.png"
+            )
+        text = "\n".join(lines)
+        self.assertIn("treat yield as overstated", text)
+
+
+class SbcPctRevenueTests(unittest.TestCase):
+    def _fact(self, start, end, value, members=()):
+        return {
+            "name": "us-gaap:ShareBasedCompensation",
+            "start": start,
+            "end": end,
+            "members": frozenset(members),
+            "value": value,
+            "unit": "USD",
+        }
+
+    def test_expense_sum_dimensioned_only(self):
+        d = dt.date
+        start, end = d(2026, 1, 1), d(2026, 3, 31)
+        # NOW Q1 2026 expense by function, verified live Dec 18,
+        # 2026: 84 + 12 + 150 + 236 + 76 = $558M. The
+        # dimension-free cash-flow addback is $547M and excluded.
+        members = [
+            (("x:Axis", "x:CostMember"), 84e6),
+            (("x:Axis", "x:TechMember"), 12e6),
+            (("x:Axis", "x:SalesMember"), 150e6),
+            (("x:Axis", "x:RdMember"), 236e6),
+            (("x:Axis", "x:GaMember"), 76e6),
+        ]
+        facts = [self._fact(start, end, v, (m,)) for m, v in members]
+        facts.append(self._fact(start, end, 84e6, (members[0][0],)))  # repeat table
+        facts.append(self._fact(start, end, 547e6))  # cash-flow addback
+        sums = main._sbc_expense_period_sums(facts)
+        self.assertEqual(sums, {(start, end): 558e6})
+        # A single component is not the total; a conflict omits.
+        self.assertEqual(main._sbc_expense_period_sums(facts[:1]), {})
+        conflict = facts + [self._fact(start, end, 90e6, (members[0][0],))]
+        self.assertEqual(main._sbc_expense_period_sums(conflict), {})
+
+    def test_pct_series_matches_known_now_quarters(self):
+        # Verified live Dec 18, 2026: SBC expense $558M/$655M/$633M
+        # on revenue $3,770M/$3,987M/$4,106M in Q1-Q3 2026.
+        d = dt.date
+        raw = [
+            (d(2025, 1, 1), d(2025, 9, 30), 1461e6, "2025-10-30"),
+            (d(2025, 1, 1), d(2025, 12, 31), 1955e6, "2026-01-29"),
+            (d(2026, 1, 1), d(2026, 3, 31), 558e6, "2026-04-23"),
+            (d(2026, 1, 1), d(2026, 6, 30), 1213e6, "2026-07-23"),
+            (d(2026, 4, 1), d(2026, 6, 30), 655e6, "2026-07-23"),
+            (d(2026, 1, 1), d(2026, 9, 30), 1846e6, "2026-10-28"),
+            (d(2026, 7, 1), d(2026, 9, 30), 633e6, "2026-10-28"),
+        ]
+        rows = [{"start": s, "end": e, "val": v, "filed": f} for s, e, v, f in raw]
+        revenue = [
+            (d(2025, 12, 31), 3568e6, d(2026, 1, 29)),
+            (d(2026, 3, 31), 3770e6, d(2026, 4, 23)),
+            (d(2026, 6, 30), 3987e6, d(2026, 7, 23)),
+            (d(2026, 9, 30), 4106e6, d(2026, 10, 28)),
+        ]
+        pts, derived = main._sbc_pct_revenue_series(rows, revenue)
+        by_end = dict(pts)
+        self.assertAlmostEqual(by_end[d(2026, 3, 31)], 14.8, places=1)
+        self.assertAlmostEqual(by_end[d(2026, 6, 30)], 16.4, places=1)
+        self.assertAlmostEqual(by_end[d(2026, 9, 30)], 15.4, places=1)
+        self.assertIn(d(2025, 12, 31), derived)  # Q4 = FY minus 9M
+        self.assertNotIn(d(2026, 9, 30), derived)
+
+    def test_pct_series_omits_unmatched_and_impossible(self):
+        d = dt.date
+        rows = [
+            {"start": d(2026, 1, 1), "end": d(2026, 3, 31), "val": 558e6, "filed": "2026-04-23"},
+            {"start": d(2026, 4, 1), "end": d(2026, 6, 30), "val": 5000e6, "filed": "2026-07-23"},
+        ]
+        revenue = [(d(2026, 6, 30), 3987e6, d(2026, 7, 23))]  # Q1 unmatched, Q2 over 100%
+        pts, _derived = main._sbc_pct_revenue_series(rows, revenue)
+        self.assertEqual(pts, [])
 
 
 if __name__ == "__main__":

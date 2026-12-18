@@ -269,7 +269,11 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 # computed from SEC operating income + D&A. Older caches would
 # serve the wrong series for up to 24h.
 # v5: KPI series may carry a vintage-change footnote note.
-_CACHE_SCHEMA = 5
+# v6: UBER fundamentals may carry an insurance_reserve_build series
+# (extension XBRL, deducted in adj FCF) and NOW KPI may carry an
+# SBC % of revenue series. Older caches lack both and would serve
+# the overstated UBER adj FCF yield for up to 24h.
+_CACHE_SCHEMA = 6
 _NEGATIVE_TTL_SECONDS = 300
 
 
@@ -1832,6 +1836,19 @@ KPI_MAP.setdefault(
     "NOW",
     [
         _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
+        {
+            # SBC expense allocated by function (dimensioned
+            # ShareBasedCompensation facts in the filing, summed)
+            # over quarterly revenue. The dimension-free company
+            # facts value is the cash-flow addback and runs lower
+            # (Q1 2026: $547M addback vs $558M expense on $3,770M
+            # revenue, 14.5% vs 14.8%; verified live Dec 18, 2026
+            # against the 10-Qs for Q1-Q3 2026).
+            "label": "SBC % of revenue",
+            "sbc_pct_revenue": True,
+            "fmt": "pct",
+            "source": "SEC EDGAR XBRL (SBC expense by function / revenue)",
+        },
         _cf_spec("Remaining performance obligations", "RevenueRemainingPerformanceObligation"),
         _cf_spec("Operating cash flow", "NetCashProvidedByUsedInOperatingActivities"),
     ],
@@ -2097,6 +2114,94 @@ def _merge_filing_points(
             store.setdefault(key, v)
 
 
+def _sbc_expense_period_sums(facts: list[dict]) -> dict:
+    """{(start, end): total} SBC expense for one filing: the sum of
+    dimensioned us-gaap:ShareBasedCompensation facts (expense
+    allocated by function: cost of revenue, sales and marketing,
+    R&D, G&A). The dimension-free fact is the cash-flow addback,
+    a different (lower) number, and is excluded here.
+
+    Identical facts repeated across tables count once. The same
+    member set carrying two different values for one period is a
+    conflict and omits that period rather than guessing. A period
+    with fewer than two member sets is omitted: a single dimensioned
+    fact is a component, not the total."""
+    per_member: dict = {}
+    conflicts: set = set()
+    for f in facts:
+        if f["name"] != "us-gaap:ShareBasedCompensation":
+            continue
+        if f.get("unit") != "USD" or f["start"] is None or not f["members"]:
+            continue
+        key = (f["start"], f["end"], f["members"])
+        if key in per_member and per_member[key] != f["value"]:
+            conflicts.add((f["start"], f["end"]))
+        else:
+            per_member[key] = f["value"]
+    totals: dict = {}
+    member_counts: dict = {}
+    for (start, end, _members), val in per_member.items():
+        totals[(start, end)] = totals.get((start, end), 0.0) + val
+        member_counts[(start, end)] = member_counts.get((start, end), 0) + 1
+    return {
+        key: val for key, val in totals.items() if key not in conflicts and member_counts[key] >= 2
+    }
+
+
+def _sbc_pct_revenue_series(sbc_rows: list[dict], revenue_pts: list[tuple]):
+    """Quarterly SBC % of revenue: ([(end, pct)], derived_ends).
+
+    sbc_rows are cumulative/direct expense rows (start, end, val,
+    filed) as _fc_quarterly takes; revenue_pts are quarterly
+    (end, value, filed) points. Periods match by quarter end, both
+    sides quarterly, so a YTD numerator never divides a quarterly
+    denominator. Q4 expense derived as FY minus 9M is reported in
+    derived_ends. Points outside 0-100% are omitted as manufactured
+    (mismatched periods), never printed."""
+    rev_by_end = {p[0]: p[1] for p in revenue_pts}
+    direct_ends = {
+        r["end"]
+        for r in sbc_rows
+        if r["start"] is not None and _dur_class(r["start"], r["end"]) == "qtr"
+    }
+    pts = []
+    derived_ends = set()
+    for end, sbc, _filed in _fc_quarterly(sbc_rows):
+        rev = rev_by_end.get(end)
+        if not rev or rev <= 0:
+            continue
+        pct = sbc / rev * 100
+        if not math.isfinite(pct) or not 0 < pct <= 100:
+            continue
+        pts.append((end, pct))
+        if end not in direct_ends:
+            derived_ends.add(end)
+    return pts, derived_ends
+
+
+def _cumulative_rows_from_facts(facts: list[dict], concept: str, filed: str) -> dict:
+    """{(start, end): (value, filed)} for one dimension-free USD
+    duration concept in one filing (a cumulative cash-flow line
+    such as uber:IncreaseDecreaseInInsuranceReserve, tagged YTD in
+    10-Qs and annual in 10-Ks). Dimensioned facts are subtotals and
+    excluded; conflicting values for one period omit that period."""
+    out: dict = {}
+    conflicts: set = set()
+    for f in facts:
+        if f["name"] != concept:
+            continue
+        if f.get("unit") != "USD" or f["start"] is None or f["members"]:
+            continue
+        key = (f["start"], f["end"])
+        if key in out and out[key][0] != f["value"]:
+            conflicts.add(key)
+        else:
+            out[key] = (f["value"], filed)
+    for key in conflicts:
+        out.pop(key, None)
+    return out
+
+
 def _assemble_series(points_by_key: dict):
     """points_by_key: (start, end, dur_class) -> value.
     Returns (period_label, [(end, value), ...], derived_ends) or None.
@@ -2167,14 +2272,24 @@ def _vintage_change_note(rows: list[dict], ocf_unchanged: bool = False) -> str:
         if not math.isfinite(val):
             continue
         by_period.setdefault((start, end), []).append((str(r.get("filed", "")), val))
+    if not by_period:
+        return ""
+    # Only flag restatements inside the displayed window: last 5
+    # years of periods. Older vintage rewrites are noise.
+    latest_end = max(end for (_st, end) in by_period)
+    cutoff = latest_end - _dt.timedelta(days=5 * 365)
     worst = None
     for (_start, end), vintages in by_period.items():
+        if end < cutoff:
+            continue
         vintages.sort()
         (first_filed, first_val), (last_filed, last_val) = vintages[0], vintages[-1]
         if first_filed == last_filed or first_val == 0:
             continue
         pct = (last_val / first_val - 1) * 100
-        if abs(pct) < 0.5:
+        # Sanity cap: sign flips and tiny-base blowups are tagging
+        # artifacts, not readable restatements.
+        if abs(pct) < 0.5 or abs(pct) > 200 or (first_val < 0) != (last_val < 0):
             continue
         if worst is None or abs(pct) > abs(worst[0]):
             worst = (pct, end, last_filed)
@@ -2716,6 +2831,10 @@ def _fetch_kpi_live(ticker: str) -> dict:
         points_by_spec: list[dict] = [{} for _ in specs]
         mda: dict[str, dict] = {"gross_bookings": {}, "trips": {}, "mapc": {}, "annual_trips": {}}
         rev_points: dict = {}
+        # (start, end) -> (SBC expense total, filing date), newest
+        # filing wins, for the SBC % of revenue derived series.
+        sbc_expense: dict = {}
+        want_sbc_pct = any("sbc_pct_revenue" in spec for spec in specs)
         for _form, _fdate, acc, doc in filings:
             try:
                 html = _fetch_filing_html(cik, acc, doc)
@@ -2735,6 +2854,9 @@ def _fetch_kpi_live(ticker: str) -> dict:
                         combine=spec.get("combine"),
                         expected_unit=spec.get("unit", "USD"),
                     )
+            if want_sbc_pct:
+                for key, val in _sbc_expense_period_sums(facts).items():
+                    sbc_expense.setdefault(key, (val, _fdate))
             if ticker == "UBER":
                 try:
                     for k, pts in _parse_uber_mda(html).items():
@@ -2826,6 +2948,36 @@ def _fetch_kpi_live(ticker: str) -> dict:
                 else:
                     omitted.append(f"{label}, no quarterly revenue / gross bookings overlap")
                 continue
+            if "sbc_pct_revenue" in spec:
+                gaap, ok = _fc_companyfacts(ticker)
+                _concept, rev_pts = (
+                    _fc_pick_series(gaap, _FC_CONCEPTS["revenue"], "quarterly")
+                    if ok
+                    else (None, [])
+                )
+                if not ok:
+                    partial = True
+                    errors.append("company facts revenue failed for SBC % of revenue")
+                sbc_rows = [
+                    {"start": start, "end": end, "val": val, "filed": filed}
+                    for (start, end), (val, filed) in sbc_expense.items()
+                ]
+                ratio, derived_ends = _sbc_pct_revenue_series(sbc_rows, rev_pts)
+                if len(ratio) >= 4:
+                    shown = ratio[-12:]
+                    series.append(
+                        {
+                            "label": label,
+                            "fmt": "pct",
+                            "period": "quarterly",
+                            "points": [(str(e), v) for e, v in shown],
+                            "derived_points": [str(e) for e, _v in shown if e in derived_ends],
+                            "source": spec["source"],
+                        }
+                    )
+                else:
+                    omitted.append(f"{label}, no quarterly SBC expense / revenue overlap")
+                continue
             assembled = _assemble_series(points_by_spec[i])
             if assembled is not None:
                 period, pts, derived_ends = assembled
@@ -2901,6 +3053,126 @@ def fetch_kpi(ticker: str) -> dict:
     complete = not data.get("partial") and bool(data.get("series"))
     _save_cache(cache_path, ticker, data, complete, KPI_CACHE_TTL_SECONDS)
     return data
+
+
+_BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def _text_panel(title: str, pts: list, fmt_fn, width: int = 94, rows: int = 6) -> list[str]:
+    """Native terminal panel: title, latest, bar chart in block
+    characters, max/min scale, date range. Legible at any terminal
+    size because it is text, not a downscaled image."""
+    pts = [(d, float(v)) for d, v in pts if v is not None and math.isfinite(float(v))]
+    if not pts:
+        return []
+    vals = [v for _, v in pts]
+    lo, hi = min(vals), max(vals)
+    latest = vals[-1]
+    head = f"{title}  {fmt_fn(latest)}"
+    scale = f"max {fmt_fn(hi)}  min {fmt_fn(lo)}"
+    lines = [
+        head[:width].ljust(width - len(scale)) + scale
+        if len(head) + len(scale) < width
+        else head[:width]
+    ]
+    # Downsample to at most width-2 bars by taking last in bucket.
+    max_bars = width - 2
+    if len(vals) > max_bars:
+        step = len(vals) / max_bars
+        vals = [vals[min(len(vals) - 1, int(i * step))] for i in range(max_bars)]
+    span = (hi - lo) or 1.0
+    # Baseline at min(0, lo) so negative series read correctly.
+    base = min(0.0, lo)
+    top = max(0.0, hi)
+    span = (top - base) or 1.0
+    levels = rows * 8
+    heights = [max(1, round((v - base) / span * levels)) if v != base else 1 for v in vals]
+    bar_w = max(1, (width - 2) // max(1, len(heights)))
+    for r in range(rows, 0, -1):
+        row = []
+        for h in heights:
+            cell = h - (r - 1) * 8
+            ch = _BLOCKS[8] if cell >= 8 else _BLOCKS[max(0, cell)]
+            row.append(ch * bar_w)
+        lines.append("".join(row))
+    dates = f"{pts[0][0]} to {pts[-1][0]}  ({len(pts)} pts)"
+    lines.append(dates)
+    return [ln[:width].ljust(width) for ln in lines]
+
+
+def _panel_grid(panels: list[list[str]], cols: int = 2, gap: int = 4) -> list[str]:
+    """Lay text panels side by side, padding to equal height."""
+    out = []
+    for i in range(0, len(panels), cols):
+        chunk = panels[i : i + cols]
+        height = max(len(p) for p in chunk)
+        width = max(len(ln) for p in chunk for ln in p)
+        chunk = [p + [" " * width] * (height - len(p)) for p in chunk]
+        for r in range(height):
+            out.append((" " * gap).join(p[r].ljust(width) for p in chunk).rstrip())
+        out.append("")
+    return out
+
+
+def kpi_text_panels(series: list[dict], fc_data: dict, tab: str, width: int = 94) -> list[str]:
+    """All KPI tab panels as native text: fiscal cards first, then
+    company KPIs split by format like the PNG screen."""
+    panels = []
+    s = {}
+    if fc_data:
+        s = {n: [(p[0], p[1]) for p in pts] for n, pts in fc_data.get("series", {}).items()}
+    money = lambda v: _fmt_compact(v, money=True)  # noqa: E731
+    if tab == "fundamentals":
+        for key, title, fn in (
+            ("revenue", "Revenue (quarterly)", money),
+            ("eps", "Diluted EPS (quarterly)", lambda v: f"${v:.2f}"),
+            ("ocf", "Operating cash flow (quarterly)", money),
+            ("shares_diluted", "Diluted shares", lambda v: _fmt_compact(v)),
+        ):
+            if len(s.get(key, [])) >= 4:
+                panels.append(_text_panel(title, s[key][-20:], fn, width=width))
+        # Adj FCF quarterly: OCF - capex - SBC (- insurance build).
+        capex, sbc = dict(s.get("capex", [])), dict(s.get("sbc", []))
+        ins = dict(s.get("insurance_reserve_build", []))
+        fcf = [
+            (e, v - capex[e] - sbc[e] - ins.get(e, 0.0))
+            for e, v in s.get("ocf", [])
+            if e in capex and e in sbc and (not ins or e in ins)
+        ]
+        if len(fcf) >= 4:
+            panels.append(_text_panel("Adj FCF (quarterly)", fcf[-20:], money, width=width))
+        rev = dict(s.get("revenue", []))
+        for key, title in (
+            ("gross_profit", "Gross margin"),
+            ("operating_income", "Operating margin"),
+            ("net_income", "Net margin"),
+        ):
+            mp = [(e, v / rev[e] * 100) for e, v in s.get(key, []) if rev.get(e)]
+            if len(mp) >= 4:
+                panels.append(_text_panel(title, mp[-20:], lambda v: f"{v:.1f}%", width=width))
+    else:
+        if fc_data:
+            val = _fc_valuation_series(fc_data)
+            for key, title, fn in (
+                ("pe", "P/E trailing", lambda v: f"{v:.1f}x"),
+                ("ps", "Price / sales TTM", lambda v: f"{v:.1f}x"),
+                ("pb", "Price / book", lambda v: f"{v:.1f}x"),
+                ("ev_ebitda", "EV/EBITDA TTM", lambda v: f"{v:.1f}x"),
+                ("ev_ebit", "EV/EBIT TTM", lambda v: f"{v:.1f}x"),
+                ("adj_fcf_yield", "Adj FCF yield", lambda v: f"{v:.1f}%"),
+                ("div_yield", "Dividend yield", lambda v: f"{v:.2f}%"),
+            ):
+                if len(val.get(key, [])) >= 4:
+                    panels.append(_text_panel(title, val[key][-40:], fn, width=width))
+    want_money = tab == "fundamentals"
+    sel = [x for x in series if (x["fmt"] == "money") == want_money] or list(series)
+    for x in sel:
+        pts = [(_dt.date.fromisoformat(str(e)[:10]), v) for e, v in x["points"]]
+        panels.append(
+            _text_panel(x["label"], pts, lambda v, f=x["fmt"]: _fmt_kpi_value(v, f), width=width)
+        )
+    panels = [p for p in panels if p]
+    return _panel_grid(panels, cols=2)
 
 
 @_render_locked
@@ -3101,6 +3373,54 @@ def _fc_companyfacts(ticker: str):
         return (gaap, True) if isinstance(gaap, dict) and gaap else ({}, False)
     except Exception:
         return {}, False
+
+
+# Uber cash-flow statement line for the build in insurance
+# reserves. Extension concept, so company facts does not serve it;
+# read from filing inline XBRL like the Insurance reserves KPI.
+# Verified live Dec 18, 2026: FY2025 $2.660B (10-K filed
+# 2026-02-13), 9M 2025 $2.079B, 9M 2026 $1.253B (10-Q filed
+# 2026-11-04), TTM through Q3 2026 $1.834B.
+_UBER_INSURANCE_BUILD_CONCEPT = "uber:IncreaseDecreaseInInsuranceReserve"
+
+
+def _fetch_uber_insurance_build():
+    """Quarterly insurance reserve build [(end, value, filed)] for
+    UBER, plus a partial flag. The filing tag is cumulative (Q1,
+    H1, 9M in 10-Qs, annual in 10-Ks), so quarters come from
+    differencing YTD chains sharing a fiscal-year start, the same
+    _fc_quarterly derivation as company-facts cash-flow lines.
+    Earliest filing wins per period (point-in-time, matching
+    _fc_rows): a comparative re-filed a year later must not move
+    the date the value became knowable. Fetch failures set partial
+    so the result is not cached as complete; no tag found returns
+    an empty series and the caller keeps the overstated-yield
+    warning instead of deducting an invented number."""
+    try:
+        cik = _ticker_to_cik("UBER")
+        if not cik:
+            return [], True
+        filings = _edgar_filings("UBER", limit=12)
+    except Exception:
+        return [], True
+    merged: dict = {}
+    partial = False
+    for _form, fdate, acc, doc in reversed(filings):  # oldest first
+        try:
+            html = _fetch_filing_html(cik, acc, doc)
+            facts = _xbrl_parse_facts(html)
+        except Exception:
+            partial = True
+            continue
+        for key, val_filed in _cumulative_rows_from_facts(
+            facts, _UBER_INSURANCE_BUILD_CONCEPT, fdate
+        ).items():
+            merged.setdefault(key, val_filed)
+    rows = [
+        {"start": start, "end": end, "val": val, "filed": filed}
+        for (start, end), (val, filed) in merged.items()
+    ]
+    return _fc_quarterly(rows), partial
 
 
 _FC_EXPECTED_UNITS = {
@@ -3463,6 +3783,16 @@ def fetch_fiscal(ticker: str) -> dict:
                 fundamentals["series"][name] = [
                     [str(e), v, str(f) if f else None] for e, v, f in pts
                 ]
+        if ticker == "UBER":
+            # Extension concept, not in company facts: adj FCF
+            # deducts the insurance reserve build on top of SBC.
+            ins_pts, ins_partial = _fetch_uber_insurance_build()
+            partial = partial or ins_partial
+            if ins_pts:
+                fundamentals["concepts"]["insurance_reserve_build"] = _UBER_INSURANCE_BUILD_CONCEPT
+                fundamentals["series"]["insurance_reserve_build"] = [
+                    [str(e), v, str(f) if f else None] for e, v, f in ins_pts
+                ]
         if not fundamentals["series"]:
             partial = True
         _save_cache(cache_path, ticker, fundamentals, not partial, FC_CACHE_TTL_SECONDS)
@@ -3607,6 +3937,12 @@ def _fc_valuation_series(data: dict) -> dict:
     ocf_ttm = _fc_ttm(s.get("ocf", []))
     capex_ttm = _fc_ttm(s.get("capex", []))
     sbc_ttm = _fc_ttm(s.get("sbc", []))
+    # UBER only: insurance reserve build, deducted in adj FCF on
+    # top of SBC. Present only when the extension tag resolved;
+    # when present, a TTM without a matching insurance point is
+    # omitted rather than shown unadjusted.
+    ins_ttm = _fc_ttm(s.get("insurance_reserve_build", []))
+    require_insurance = bool(s.get("insurance_reserve_build"))
     dividends = data.get("dividends", [])
     ev_debt_names = [
         "debt_noncurrent",
@@ -3679,7 +4015,14 @@ def _fc_valuation_series(data: dict) -> dict:
         sbc = _fc_asof_pt(sbc_ttm, when, by_filed=True)
         if sh and ocf and capex and sbc and ocf[0] == capex[0] == sbc[0] and close_enough(sh, ocf):
             adj_fcf = ocf[1] - capex[1] - sbc[1]
-            out["adj_fcf_yield"].append((when, adj_fcf / (px * sh[1]) * 100))
+            if require_insurance:
+                ins = _fc_asof_pt(ins_ttm, when, by_filed=True)
+                if not ins or ins[0] != ocf[0]:
+                    adj_fcf = None
+                else:
+                    adj_fcf -= ins[1]
+            if adj_fcf is not None:
+                out["adj_fcf_yield"].append((when, adj_fcf / (px * sh[1]) * 100))
         if dividends and px > 0:
             ttm_div = sum(v for d, v in dividends if when - _dt.timedelta(days=365) < d <= when)
             if ttm_div > 0:
@@ -4057,9 +4400,13 @@ def render_fiscal_chart(
     else:
         omitted.append("EV/EBITDA (operating income / D&A history too thin)")
 
+    # UBER adj FCF also deducts the insurance reserve build when
+    # that series resolved; the label says so only then.
+    has_insurance = bool(s.get("insurance_reserve_build"))
+    adj_fcf_formula = "OCF - capex - SBC" + (" - insurance reserve build" if has_insurance else "")
     for key, title, fmt, note in (
         ("ev_ebit", "EV/EBIT", mult, "EV approx / TTM operating income, EDGAR"),
-        ("adj_fcf_yield", "Adj FCF yield", pct, "TTM (OCF - capex - SBC) / mkt cap, EDGAR"),
+        ("adj_fcf_yield", "Adj FCF yield", pct, f"TTM ({adj_fcf_formula}) / mkt cap, EDGAR"),
     ):
         if not is_bank and len(val.get(key, [])) >= 12:
 
@@ -4156,12 +4503,15 @@ def render_fiscal_chart(
     if not is_bank and s.get("ocf") and s.get("capex"):
         capex_by_end = dict(s["capex"])
         sbc_by_end = dict(s.get("sbc", []))
-        # Adjusted FCF by default: OCF - capex - SBC. Quarters
-        # without an SBC tag are dropped, never shown unadjusted.
+        ins_by_end = dict(s.get("insurance_reserve_build", []))
+        # Adjusted FCF by default: OCF - capex - SBC, and for UBER
+        # minus the insurance reserve build when that series
+        # resolved. Quarters without every required tag are
+        # dropped, never shown unadjusted or partly adjusted.
         fcf = [
-            (e, v - capex_by_end[e] - sbc_by_end[e])
+            (e, v - capex_by_end[e] - sbc_by_end[e] - ins_by_end.get(e, 0.0))
             for e, v in s["ocf"]
-            if e in capex_by_end and e in sbc_by_end
+            if e in capex_by_end and e in sbc_by_end and (not has_insurance or e in ins_by_end)
         ]
         if len(fcf) >= 8:
 
@@ -4172,7 +4522,7 @@ def render_fiscal_chart(
             cards.append(("Adj FCF (quarterly)", draw_fcf))
             lines.append(
                 f"  {'Adj FCF (quarter)':<34}{money(fcf[-1][1]):>10}  {fcf[-1][0]}"
-                "  [OCF - capex - SBC, EDGAR]"
+                f"  [{adj_fcf_formula}, EDGAR]"
             )
         else:
             omitted.append("Adj FCF bars (cash-flow/SBC quarters too thin)")
@@ -4270,7 +4620,14 @@ def render_fiscal_chart(
         omitted.append("Book value per share (equity history too thin)")
 
     lines.extend(_anomaly_lines(data.get("ticker", ""), s))
-    if data.get("ticker") == "UBER":
+    if data.get("ticker") == "UBER" and has_insurance:
+        ins_ttm = _fc_ttm(s.get("insurance_reserve_build", []))
+        ttm_note = f"; TTM build {money(ins_ttm[-1][1])} to {ins_ttm[-1][0]}" if ins_ttm else ""
+        lines.append(
+            "  Note: UBER adj FCF deducts insurance reserve build"
+            f" ({_UBER_INSURANCE_BUILD_CONCEPT}) in addition to SBC{ttm_note}"
+        )
+    elif data.get("ticker") == "UBER":
         lines.append(
             "  Note: UBER adj FCF does not yet deduct insurance reserve build"
             " (custom XBRL tag, see Insurance reserves KPI); treat yield as overstated"
@@ -4642,8 +4999,7 @@ HELP_TEXT = """COMMANDS  (case-insensitive, type in the top command line, Enter 
                            AWS/ads; META Reality Labs; NVDA Data
                            Center/Gaming; GOOG YouTube/Cloud; AVGO
                            segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
-                           FC/FUND/METRICS are deprecated aliases that
-                           open the matching KPI tab.
+                           VAL opens the Metrics tab.
   <TICKER> DES             company description, market data, short interest
                            (Nasdaq) + daily short volume (FINRA)
   <TICKER> FA              financials (annual income / balance / cash flow)
@@ -4747,7 +5103,7 @@ class TerminalApp(App):
         from textual.widgets import Input, RichLog, Static
 
         yield Input(
-            placeholder="  command:  NVDA GP  |  NVDA GF  |  NVDA KPI  |  NVDA FC  |  NVDA CN  |  WEI  |  BT NVDA SMA 50 200  |  HELP",
+            placeholder="  command:  NVDA GP  |  NVDA GF  |  NVDA KPI  |  NVDA VAL  |  NVDA CN  |  WEI  |  BT NVDA SMA 50 200  |  HELP",
             id="cmd",
         )
         yield Static("", id="ticker_header")
@@ -5053,9 +5409,6 @@ class TerminalApp(App):
                 "GP",
                 "GF",
                 "KPI",
-                "FC",
-                "FUND",
-                "METRICS",
                 "VAL",
                 "DES",
                 "FA",
@@ -5070,7 +5423,7 @@ class TerminalApp(App):
                 self._log(f"Unknown function '{fn}' for {ticker}. Type HELP.")
                 return
             self._hide_world()
-            if fn in ("GP", "GF", "KPI", "FC", "FUND", "METRICS", "VAL"):
+            if fn in ("GP", "GF", "KPI", "VAL"):
                 self._hide_chart()  # never leave the prior chart up
             else:
                 self._hide_chart()
@@ -5084,10 +5437,8 @@ class TerminalApp(App):
                 tab = parts[2].lower() if len(parts) > 2 else "fundamentals"
                 tab = "metrics" if tab.startswith("met") else "fundamentals"
                 await self._cmd_kpi(ticker, tab=tab)
-            elif fn in ("FC", "FUND", "METRICS", "VAL"):
-                tab = "metrics" if fn in ("METRICS", "VAL") else "fundamentals"
-                self._log(f"{fn} is deprecated: merged into KPI. Showing KPI {tab} tab.")
-                await self._cmd_kpi(ticker, tab=tab)
+            elif fn == "VAL":
+                await self._cmd_kpi(ticker, tab="metrics")
             elif fn == "DES":
                 await self._cmd_des(ticker)
             elif fn == "FA":
@@ -5210,9 +5561,12 @@ class TerminalApp(App):
             self._log(f"KPI {ticker}: no company metrics returned.")
             return
         png = _unique_png(ticker, "kpi")
+        fiscal_lines = []
         try:
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(render_kpi_screen, ticker, series, fc_data, png, tab=tab)
+            _, fiscal_lines = await asyncio.to_thread(
+                render_kpi_screen, ticker, series, fc_data, png, tab=tab
+            )
             chart_ok = True
         except Exception as e:
             self._hide_chart()
@@ -5232,31 +5586,16 @@ class TerminalApp(App):
                 style=MUTED,
             )
         self._log(head)
+        # Native text panels in the TUI: half-cell image panels were
+        # unreadable pixel blocks. PNG still written for full-res.
+        self._hide_chart()
+        try:
+            panel_lines = kpi_text_panels(series, fc_data, tab)
+        except Exception as e:
+            panel_lines = [f"  (text panels failed: {e})"]
+        self._log_lines(panel_lines)
         if chart_ok:
-            cap = Text()
-            cap.append(f"{ticker} KPI {tab} tab", style=f"bold {YELLOW}")
-            cap.append("  (panels left to right, top to bottom)", style=MUTED)
-            parts = []
-            for s_ in series:
-                pts_ = [(_dt.date.fromisoformat(e), v) for e, v in s_["points"]]
-                vals_ = [v for _, v in pts_]
-                yoy_ = _kpi_yoy(pts_, s_["period"])
-                yoy_s_ = f" ({yoy_:+.1f}% YoY)" if yoy_ is not None else ""
-                parts.append(
-                    f"{s_['label']} {_fmt_kpi_value(vals_[-1], s_['fmt'])}{yoy_s_}"
-                    f" [range {_fmt_kpi_value(min(vals_), s_['fmt'])}"
-                    f" to {_fmt_kpi_value(max(vals_), s_['fmt'])},"
-                    f" {pts_[0][0]} to {pts_[-1][0]}]"
-                )
-            cap.append("\n" + "  |  ".join(parts), style=WHITE)
-            kpi_rows = 24 + 6 * ((len(series) + 1) // 2)
-            shown = await self._show_rendered(
-                png,
-                cap,
-                kpi_rows,
-                lambda out: render_kpi_screen(ticker, series, fc_data, out, tab=tab, tui=True),
-            )
-            self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
+            self._log(f"Chart PNG: {png}  (open it to view full-res)")
         lines = [f"KPI {ticker} -- latest values"]
         for s in series:
             pts = [(_dt.date.fromisoformat(e), v) for e, v in s["points"]]
@@ -5274,6 +5613,8 @@ class TerminalApp(App):
             if s.get("note"):
                 lines.append(f"  {s['label']}: {s['note']}")
         self._log_lines(lines)
+        if fiscal_lines:
+            self._log_lines([f"KPI {ticker} {tab} -- fiscal cards"] + fiscal_lines)
         if data.get("partial"):
             self._log("  Note: KPI fetch was partial; result cached only briefly.")
         omitted = data.get("omitted", [])
@@ -5282,52 +5623,6 @@ class TerminalApp(App):
                 ["  Omitted (no data in SEC EDGAR XBRL / yfinance, not invented):"]
                 + [f"  - {o}" for o in omitted]
             )
-
-    async def _cmd_fiscal(self, ticker: str, view: str = "fundamentals"):
-        self._log(f"{view.title()} {ticker} -- Qualterm (yfinance + SEC EDGAR XBRL)...")
-        data = await asyncio.to_thread(fetch_fiscal, ticker)
-        png = _unique_png(ticker, "fc")
-        try:
-            SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-            _, lines = await asyncio.to_thread(render_fiscal_chart, ticker, data, png, view=view)
-            chart_ok = True
-        except Exception as e:
-            self._hide_chart()
-            self._log(
-                f"{view.title()} {ticker}: chart render failed ({e}); no ASCII fallback is used."
-            )
-            chart_ok = False
-            lines = []
-        if chart_ok:
-            head = Text()
-            head.append(f"{view.title()} {ticker}", style=f"bold {YELLOW}")
-            head.append("  --  Qualterm\n", style=WHITE)
-            self._log(head)
-            cap = Text()
-            cap.append(f"{ticker} {view.title()} | Qualterm", style=f"bold {YELLOW}")
-            cap.append(
-                "  price: yfinance split-adj close; fundamentals: SEC EDGAR XBRL"
-                "  |  latest values in log below",
-                style=WHITE,
-            )
-            card_names = [
-                ln[:34].strip()
-                for ln in lines
-                if ln.startswith("  ") and not ln.startswith("   ") and "Note:" not in ln
-            ]
-            if card_names:
-                cap.append(
-                    "\ncards left to right, top to bottom: " + "  |  ".join(card_names),
-                    style=WHITE,
-                )
-            shown = await self._show_rendered(
-                png,
-                cap,
-                42,
-                lambda out: render_fiscal_chart(ticker, data, out, tui=True, view=view),
-            )
-            self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
-            self._log_lines([f"{view.title()} {ticker} -- latest values"] + lines)
 
     async def _cmd_des(self, ticker: str):
         # Independent fetches concurrently; short blocks render even

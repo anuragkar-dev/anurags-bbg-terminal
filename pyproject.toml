@@ -50,7 +50,6 @@ research = [
 
 [project.scripts]
 qualterm = "main:main"
-anurag-terminal = "main:main"
 
 [tool.setuptools]
 py-modules = ["main"]

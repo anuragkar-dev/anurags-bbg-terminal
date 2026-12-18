@@ -45,8 +45,8 @@ COMMANDS = [
     ("UBER KPI", 60),
     ("NVDA KPI", 45),
     ("AMZN KPI", 45),
-    ("NVDA FC", 60),
-    ("COF FC", 60),
+    ("NVDA VAL", 60),
+    ("COF VAL", 60),
     ("NVDA GF", 25),
     ("NVDA FA", 15),
     ("NVDA CN", 20),
@@ -254,27 +254,27 @@ async def main(out_dir: Path) -> int:
                 check_chart(app, segment, "AMZN", "kpi", before_pngs, "AMZN KPI")
                 check("AMZN KPI AWS chart", "AWS net sales" in segment)
                 check("AMZN KPI advertising chart", "Advertising services revenue" in segment)
-            elif cmd == "NVDA FC":
-                check_chart(app, segment, "NVDA", "fc", before_pngs, "NVDA FC")
-                check("FC drawdown card", "Drawdown from ATH" in segment)
+            elif cmd == "NVDA VAL":
+                check_chart(app, segment, "NVDA", "kpi", before_pngs, "NVDA VAL")
+                check("VAL drawdown card", "Drawdown from ATH" in segment)
                 check(
-                    "FC forward P/E current-only marker (or explicit n/a)",
+                    "VAL forward P/E current-only marker (or explicit n/a)",
                     "current only" in segment or "forward n/a" in segment,
                 )
                 # Valuation history must actually exist for NVDA:
                 # latest-filed dedupe once collapsed these to
                 # 'history too thin' omissions.
                 for label in ("Price / sales (TTM)", "Price / book", "EV/EBITDA"):
-                    check(f"NVDA FC {label} present", label in segment)
+                    check(f"NVDA VAL {label} present", label in segment)
                     check(
-                        f"NVDA FC {label} not omitted as thin",
+                        f"NVDA VAL {label} not omitted as thin",
                         f"{label} (history too thin)" not in segment
                         and f"{label} (operating income" not in segment,
                     )
-            elif cmd == "COF FC":
-                check_chart(app, segment, "COF", "fc", before_pngs, "COF FC")
-                check("COF FC ROE card (bank layout)", "ROE (TTM)" in segment)
-                check("COF FC tangible book", "tangible $" in segment)
+            elif cmd == "COF VAL":
+                check_chart(app, segment, "COF", "kpi", before_pngs, "COF VAL")
+                check("COF VAL ROE card (bank layout)", "ROE (TTM)" in segment)
+                check("COF VAL tangible book", "tangible $" in segment)
             elif cmd == "NVDA GF":
                 check_chart(app, segment, "NVDA", "gf", before_pngs, "GF")
             elif cmd == "WEI":

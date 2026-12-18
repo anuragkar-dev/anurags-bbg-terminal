@@ -18,7 +18,7 @@ with a headless test pilot that ran every command against live data. The full
 original prompt is reproduced verbatim below, in the "Original prompt" section,
 so you can see exactly what was asked for and judge the result against it.
 The Dec 10 rebuilds below then added features beyond that prompt
-(real charts, technicals, KPI, FC, DES short blocks, pinned header).
+(real charts, technicals, KPI, DES short blocks, pinned header).
 
 **Dec 10, 2026 rebuild:** the all-amber look and the ASCII chart were
 replaced. The palette is now Bloomberg-like (above), GP/GF render real
@@ -61,14 +61,14 @@ computed under the old fill economics and are superseded (see
 |---|---|
 | `main.py` | The whole app: UI (Textual), data layer, real charts, technicals, backtest |
 | `pilot_test.py` | Headless Textual pilot (live data): runs every command, asserts structural checks, exits non-zero on failure; `--offline` runs the unit tests |
-| `pyproject.toml` | Project metadata, pinned dependencies, ruff config, `qualterm` entry point (legacy alias `anurag-terminal`) |
+| `pyproject.toml` | Project metadata, pinned dependencies, ruff config, `qualterm` entry point  |
 | `requirements.txt` | Runtime dependencies only, pinned (Python 3.12.3). Optional extras (`serve`, `research`) are in `pyproject.toml` |
 | `tests/test_offline.py` | Deterministic offline unit tests (synthetic fixtures, no network); run by CI |
 | `TEST_LOG.md` | What was tested, with real numbers and real failures |
-| `screenshots/<ticker>-<kind>-<session>-<rand>.png` | Chart PNGs (GP/GF/KPI/FC), full-res matplotlib renders. Filenames are unique per render so concurrent commands/sessions never overwrite each other; the exact path is printed in the TUI. Older fixed-name PNGs (`nvda-gp.png` etc.) in this repo are from pre-v0.4.0 runs |
+| `screenshots/<ticker>-<kind>-<session>-<rand>.png` | Chart PNGs (GP/GF/KPI), full-res matplotlib renders. Filenames are unique per render so concurrent commands/sessions never overwrite each other; the exact path is printed in the TUI. Older fixed-name PNGs (`nvda-gp.png` etc.) in this repo are from pre-v0.4.0 runs |
 | `screenshots/nvda-gp.svg` | NVDA GP screenshot from a pre-v0.4.0 pilot run (SVG, that is the format Textual produces) |
 | `screenshots/pilot-*.txt` | Pilot log dumps. The pilot writes these to a temp dir by default (`--out-dir` / `PILOT_OUT_DIR` to override); they are gitignored so a run never overwrites tracked logs |
-| `kpi_cache/` | Disk cache of resolved KPI/FC data, one JSON file per ticker (generated at runtime, gitignored). Complete results cache 24h; partial/failed results cache only ~5 minutes and are labelled partial |
+| `kpi_cache/` | Disk cache of resolved KPI data, one JSON file per ticker (generated at runtime, gitignored). Complete results cache 24h; partial/failed results cache only ~5 minutes and are labelled partial |
 | `.env.example` | `FRED_API_KEY` and `SEC_CONTACT_EMAIL` placeholders, no real key or personal address is in this repo |
 | `.github/workflows/ci.yml` | CI: ruff + offline unit tests on push/PR; live pilot manual/nightly only |
 | `.pre-commit-config.yaml` | Pre-commit hooks: ruff (with `--fix`) and ruff-format |
@@ -104,7 +104,7 @@ gitignored, `.env.example` is not):
   personal address is hard-coded in the app.
 - `FRED_API_KEY`, optional; enables the ECO command.
 
-Output directories: chart PNGs go to `screenshots/` and the KPI/FC
+Output directories: chart PNGs go to `screenshots/` and the KPI
 cache to `kpi_cache/`, both **next to `main.py`** (not the current
 working directory). Running from a clone, that is the repo root.
 If you `pip install .`, they are created next to the installed
@@ -193,7 +193,7 @@ check, not a currently running service.)
   fetch (some filings failed) is labelled partial and cached only
   ~5 minutes, so a transient EDGAR failure cannot present degraded
   data as current for a day. See the curated KPI map below.
-- **KPI Fundamentals/Metrics tabs** (FC merged into KPI; FC/FUND/METRICS are deprecated aliases opening the matching KPI tab), Qualterm chart cards (3×4 grid, each card titled with
+- **KPI Fundamentals/Metrics tabs** , Qualterm chart cards (3×4 grid, each card titled with
   its latest value + change): drawdown from all-time high (full price
   history, split-adjusted close), historical trailing P/E with the
   current forward P/E as a marker at the latest date only (forward
@@ -201,7 +201,18 @@ check, not a currently running service.)
   drawn), P/S, P/B, EV/EBITDA, quarterly revenue / EPS / FCF bars
   with YoY labels, gross/operating/net margin lines, diluted share
   count (split-adjusted), dividend yield history, and book /
-  tangible book value per share. Bank-like issuers (classified by
+  tangible book value per share. Adj FCF (quarterly card and Adj
+  FCF yield) is OCF minus capex minus SBC; for UBER it also
+  deducts the insurance reserve build
+  (`uber:IncreaseDecreaseInInsuranceReserve`, read from filing
+  XBRL because company facts does not serve extension concepts),
+  and quarters without every required tag are omitted rather than
+  shown partly adjusted. The NOW KPI pack includes SBC % of
+  revenue: SBC expense allocated by function (dimensioned
+  `ShareBasedCompensation` filing facts, summed) over quarterly
+  revenue. The cash-flow SBC addback runs lower (Q1 2026: $547M
+  addback vs $558M expense) and is the separate Stock-based
+  compensation series. Bank-like issuers (classified by
   SIC where available, else the no-gross-profit/operating-income
   heuristic, labelled as such) replace EV/EBITDA with ROE (TTM) and
   omit the FCF card, neither is meaningful on a bank balance sheet.
@@ -314,13 +325,13 @@ Half-cell resolution is cell-bound (roughly one pixel per column, two
 per row), so text baked into a full-res PNG is crushed to illegibility
 in the panel. Two fixes (Dec 17, 2026): (1) a native Textual caption
 above the chart carries the title, legend and key values in sharp text
-(KPI/FC captions name every panel/card in order with latest values);
+(KPI captions name every panel/card in order with latest values);
 (2) half-cell mode displays a dedicated TUI render (`*-tui.png`) with
 much larger relative axis fonts and thicker lines for GP/GF, and no
-baked text at all for the multi-panel KPI/FC grids, where no font size
+baked text at all for the multi-panel KPI grids, where no font size
 survives the downscale. The full-res PNG is always saved and its path
 printed. Chart panel height adapts per command (GP/GF 32 rows, KPI by
-panel rows, FC 42, capped so the log stays visible). One persistent
+panel rows capped so the log stays visible). One persistent
 image widget is reused across chart calls: removing and remounting it
 left the pilot's idle-wait timing out (see TEST_LOG.md).
 
@@ -398,7 +409,6 @@ Commands are case-insensitive. Type in the top command line, Enter to run.
 | `NVDA GP` | Price chart, real candles + volume + SMA20/50/200 + technicals strip (any ticker works: `AAPL GP`) |
 | `NVDA GF` | Fundamentals graph, revenue / net income / EPS / margins + latest values table |
 | `NVDA KPI` | KPI screen, Fundamentals tab: revenue/EPS/FCF bars, margins, shares, dividend yield, book value, plus money KPIs. `NVDA KPI METRICS` for Metrics tab: drawdown, P/E, P/S, P/B, EV/EBITDA, plus count/pct KPIs. SEC EDGAR XBRL + MD&A |
-| `NVDA FC` | Deprecated, merged into KPI. Opens the KPI Fundamentals tab |
 | `NVDA DES` | Bloomberg DES screen, description, company information, market data, Nasdaq short interest + FINRA daily short volume |
 | `NVDA FA` | Financials, annual income statement, balance sheet, cash flow |
 | `NVDA CN` | Company news, Bloomberg CN layout (see Panels) |
@@ -442,7 +452,7 @@ flaky by design in push CI. Action references are version tags
    was installed on the build VM. The charts themselves are real
    PNGs under `screenshots/` with unique per-render filenames.
 2. **In-TUI chart resolution is cell-bound on half-cells** (browser serve
-   and plain terminals): shapes are chunky and KPI/FC panels carry no
+   and plain terminals): shapes are chunky and KPI panels carry no
    baked text, the native caption above the chart names panels in
    order with values, and the saved PNG is full-res with its path
    printed. A Sixel/TGP terminal shows the full-res PNG directly.
@@ -493,7 +503,7 @@ flaky by design in push CI. Action references are version tags
     Computing, recasting comparatives; the KPI map follows the current
     exact member names. Uber MAPC has Q4 gaps (balance-sheet
     comparatives are vs prior year-end, and MAPC is not additive so its Q4s
-    are not derived); Amazon advertising is annual-only. Complete KPI/FC
+    are not derived); Amazon advertising is annual-only. Complete KPI
     data is cached 24h per ticker, so a complete cache survives a restart
     for up to a day; partial results cache only ~5 minutes and are
     labelled partial in the output.
