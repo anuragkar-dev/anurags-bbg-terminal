@@ -193,7 +193,7 @@ check, not a currently running service.)
   fetch (some filings failed) is labelled partial and cached only
   ~5 minutes, so a transient EDGAR failure cannot present degraded
   data as current for a day. See the curated KPI map below.
-- **FC**, Qualterm chart cards (3×4 grid, each card titled with
+- **KPI Fundamentals/Metrics tabs** (FC merged into KPI; FC/FUND/METRICS are deprecated aliases opening the matching KPI tab), Qualterm chart cards (3×4 grid, each card titled with
   its latest value + change): drawdown from all-time high (full price
   history, split-adjusted close), historical trailing P/E with the
   current forward P/E as a marker at the latest date only (forward
@@ -397,8 +397,8 @@ Commands are case-insensitive. Type in the top command line, Enter to run.
 |---|---|
 | `NVDA GP` | Price chart, real candles + volume + SMA20/50/200 + technicals strip (any ticker works: `AAPL GP`) |
 | `NVDA GF` | Fundamentals graph, revenue / net income / EPS / margins + latest values table |
-| `NVDA KPI` | Company-specific metrics, one small chart per KPI (max 6), latest value + YoY in each title, latest-values table; SEC EDGAR XBRL + MD&A, omitted when no usable data |
-| `NVDA FC` | Qualterm charts, drawdown from ATH, historical trailing P/E (+ current forward P/E), P/S, P/B, EV/EBITDA or ROE for banks, quarterly revenue/EPS/FCF bars with YoY, margins, share count, dividend yield, book/tangible book per share; yfinance + SEC EDGAR XBRL |
+| `NVDA KPI` | KPI screen, Fundamentals tab: revenue/EPS/FCF bars, margins, shares, dividend yield, book value, plus money KPIs. `NVDA KPI METRICS` for Metrics tab: drawdown, P/E, P/S, P/B, EV/EBITDA, plus count/pct KPIs. SEC EDGAR XBRL + MD&A |
+| `NVDA FC` | Deprecated, merged into KPI. Opens the KPI Fundamentals tab |
 | `NVDA DES` | Bloomberg DES screen, description, company information, market data, Nasdaq short interest + FINRA daily short volume |
 | `NVDA FA` | Financials, annual income statement, balance sheet, cash flow |
 | `NVDA CN` | Company news, Bloomberg CN layout (see Panels) |

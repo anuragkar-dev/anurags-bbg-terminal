@@ -4,8 +4,8 @@ QUALTERM. Qualterm makes investing simple. Get stock analysis, custom KPIs, valu
 
 Palette (Bloomberg-like, NOT all amber):
   black #000000 background, white #FFFFFF primary text,
-  yellow #FFFF00 sparingly (section titles, security-header price,
-  active tab), orange #FFA500 for news headlines only,
+  orange #FFA500 sparingly (section titles, security-header price,
+  active tab, news headlines),
   green #00C000 up, red #FF3333 down, blue #5B8DEF active tab / links,
   thin dark-gray #333333 borders.
 Command line pinned to the top, status bar at the bottom with clock and
@@ -127,7 +127,7 @@ except Exception:  # pragma: no cover - chart PNG still saved + path printed
 # ---------------------------------------------------------------- palette
 BLACK = "#000000"
 WHITE = "#FFFFFF"
-YELLOW = "#FFFF00"
+YELLOW = "#FFA500"  # accent orange (was yellow)
 ORANGE = "#FFA500"
 GREEN = "#00C000"
 RED = "#FF3333"
@@ -4030,6 +4030,67 @@ def render_fiscal_chart(
     return out_path, lines
 
 
+
+def render_kpi_screen(ticker, kpi_series, fc_data, out_path, tab="fundamentals", tui=False):
+    """KPI screen: Fundamentals / Metrics tabs. Each tab stacks the
+    former FC chart cards for that tab above the KPI cards split by
+    format (money KPIs under Fundamentals, count/pct KPIs under
+    Metrics), with a tab bar drawn on top, active tab orange."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    tmp_fc = out_path.with_suffix(".fc.png")
+    tmp_kpi = out_path.with_suffix(".kpi.png")
+    parts = []
+    lines = []
+    if fc_data:
+        try:
+            _, lines = render_fiscal_chart(ticker, fc_data, tmp_fc, tui=tui, view=tab)
+            parts.append(tmp_fc)
+        except Exception:
+            pass
+    want_money = tab == "fundamentals"
+    sel = [x for x in kpi_series if (x["fmt"] == "money") == want_money] or list(kpi_series)
+    if sel:
+        try:
+            render_kpi_chart(ticker, sel, tmp_kpi, tui=tui)
+            parts.append(tmp_kpi)
+        except Exception:
+            pass
+    if not parts:
+        raise ValueError(f"no KPI {tab} charts could be built from available data")
+    imgs = [Image.open(p).convert("RGB") for p in parts]
+    width = max(i.width for i in imgs)
+    imgs = [i.resize((width, int(i.height * width / i.width))) if i.width != width else i for i in imgs]
+    bar_h = 64
+    out = Image.new("RGB", (width, bar_h + sum(i.height for i in imgs)), (0, 0, 0))
+    draw = ImageDraw.Draw(out)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
+        small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
+    except Exception:
+        font = small = ImageFont.load_default()
+    draw.text((16, 14), f"{ticker} KPI", fill=(255, 165, 0), font=font)
+    x = 16 + draw.textlength(f"{ticker} KPI", font=font) + 40
+    for name in ("Fundamentals", "Metrics"):
+        active = name.lower() == tab
+        w = draw.textlength(name, font=font) + 32
+        if active:
+            draw.rounded_rectangle([x, 8, x + w, bar_h - 8], radius=10, fill=(255, 165, 0))
+            draw.text((x + 16, 14), name, fill=(0, 0, 0), font=font)
+        else:
+            draw.rounded_rectangle([x, 8, x + w, bar_h - 8], radius=10, outline=(120, 120, 120), width=2)
+            draw.text((x + 16, 14), name, fill=(200, 200, 200), font=font)
+        x += w + 16
+    draw.text((x + 8, 20), "switch: KPI FUND | KPI METRICS", fill=(150, 150, 150), font=small)
+    y = bar_h
+    for i in imgs:
+        out.paste(i, (0, y)); y += i.height
+    out.save(out_path)
+    for p in parts:
+        p.unlink(missing_ok=True)
+    return out_path, lines
+
+
 # ---------------------------------------------------------------- backtest
 # 0.1% fee + 0.1% slippage per side, signal on close t, fill at open
 # t+1, last 30% of the evaluated sample out-of-sample. See
@@ -4244,18 +4305,20 @@ HELP_TEXT = """COMMANDS  (case-insensitive, type in the top command line, Enter 
                            52w high, 1M/3M, rel volume, ATR)
   <TICKER> GF              fundamentals graph: revenue / net income / EPS /
                            margins (quarterly, annual if unavailable)
-  <TICKER> KPI             company-specific metrics:
-                           UBER insurance reserves, gross bookings, trips,
-                           MAPC, take rate; AMZN AWS/ads; META Reality Labs;
-                           NVDA Data Center/Gaming; GOOG YouTube/Cloud;
-                           AVGO segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
-  <TICKER> FC              Fundamentals tab: quarterly revenue/EPS/FCF
-                           bars with YoY labels, margins, share count,
-                           dividend yield, book value per share.
-                           yfinance price + SEC EDGAR XBRL.
-  <TICKER> METRICS         Metrics tab: drawdown from all-time high,
-                           historical trailing P/E (+ current forward
-                           P/E), P/S, P/B, EV/EBITDA (ROE for banks).
+  <TICKER> KPI [FUND|METRICS]
+                           KPI screen with Fundamentals and Metrics
+                           tabs (default Fundamentals). Fundamentals:
+                           revenue/EPS/FCF bars, margins, share count,
+                           dividend yield, book value, plus money KPIs.
+                           Metrics: drawdown, P/E, P/S, P/B, EV/EBITDA
+                           (ROE for banks), plus count/pct KPIs such as
+                           trips, MAPC, take rate. Company KPIs: UBER
+                           insurance reserves, gross bookings; AMZN
+                           AWS/ads; META Reality Labs; NVDA Data
+                           Center/Gaming; GOOG YouTube/Cloud; AVGO
+                           segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
+                           FC/FUND/METRICS are deprecated aliases that
+                           open the matching KPI tab.
   <TICKER> DES             company description, market data, short interest
                            (Nasdaq) + daily short volume (FINRA)
   <TICKER> FA              financials (annual income / balance / cash flow)
@@ -4654,11 +4717,13 @@ class TerminalApp(App):
             elif fn == "GF":
                 await self._cmd_fundamentals(ticker)
             elif fn == "KPI":
-                await self._cmd_kpi(ticker)
-            elif fn in ("FC", "FUND"):
-                await self._cmd_fiscal(ticker, view="fundamentals")
-            elif fn == "METRICS":
-                await self._cmd_fiscal(ticker, view="metrics")
+                tab = parts[2].lower() if len(parts) > 2 else "fundamentals"
+                tab = "metrics" if tab.startswith("met") else "fundamentals"
+                await self._cmd_kpi(ticker, tab=tab)
+            elif fn in ("FC", "FUND", "METRICS"):
+                tab = "metrics" if fn == "METRICS" else "fundamentals"
+                self._log(f"{fn} is deprecated: merged into KPI. Showing KPI {tab} tab.")
+                await self._cmd_kpi(ticker, tab=tab)
             elif fn == "DES":
                 await self._cmd_des(ticker)
             elif fn == "FA":
@@ -4769,18 +4834,21 @@ class TerminalApp(App):
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
             self._log_lines(table)
 
-    async def _cmd_kpi(self, ticker: str):
-        self._log(f"KPI {ticker} -- company-specific metrics (SEC EDGAR XBRL + MD&A)...")
-        data = await asyncio.to_thread(fetch_kpi, ticker)
+    async def _cmd_kpi(self, ticker: str, tab: str = "fundamentals"):
+        self._log(f"KPI {ticker} {tab} tab -- Fundamentals | Metrics (SEC EDGAR XBRL + MD&A)...")
+        data, fc_data = await asyncio.gather(
+            asyncio.to_thread(fetch_kpi, ticker),
+            asyncio.to_thread(fetch_fiscal, ticker),
+        )
         series = data.get("series", [])
-        if not series:
+        if not series and not fc_data:
             self._hide_chart()
             self._log(f"KPI {ticker}: no company metrics returned.")
             return
         png = _unique_png(ticker, "kpi")
         try:
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(render_kpi_chart, ticker, series, png)
+            await asyncio.to_thread(render_kpi_screen, ticker, series, fc_data, png, tab=tab)
             chart_ok = True
         except Exception as e:
             self._hide_chart()
@@ -4788,7 +4856,7 @@ class TerminalApp(App):
             chart_ok = False
         head = Text()
         head.append(f"KPI {ticker}", style=f"bold {YELLOW}")
-        head.append("  --  company-specific metrics (company-specific)\n", style=WHITE)
+        head.append(f"  [Fundamentals]  Metrics\n" if tab == "fundamentals" else f"  Fundamentals  [Metrics]\n", style=WHITE)
         if data.get("generic"):
             head.append(
                 "  (no curated XBRL metrics for this ticker: showing largest financial items)\n",
@@ -4797,7 +4865,7 @@ class TerminalApp(App):
         self._log(head)
         if chart_ok:
             cap = Text()
-            cap.append(f"{ticker} KPI company-specific metrics", style=f"bold {YELLOW}")
+            cap.append(f"{ticker} KPI {tab} tab", style=f"bold {YELLOW}")
             cap.append("  (panels left to right, top to bottom)", style=MUTED)
             parts = []
             for s_ in series:
@@ -4814,7 +4882,7 @@ class TerminalApp(App):
             cap.append("\n" + "  |  ".join(parts), style=WHITE)
             kpi_rows = 24 + 6 * ((len(series) + 1) // 2)
             shown = await self._show_rendered(
-                png, cap, kpi_rows, lambda out: render_kpi_chart(ticker, series, out, tui=True)
+                png, cap, kpi_rows, lambda out: render_kpi_screen(ticker, series, fc_data, out, tab=tab, tui=True)
             )
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
         lines = [f"KPI {ticker} -- latest values"]
@@ -5044,8 +5112,7 @@ class TerminalApp(App):
                     ("GP", "Price chart with candles + technicals"),
                     ("GF", "Fundamentals graph"),
                     ("KPI", "Company-specific metrics"),
-                    ("FC", "Fundamentals tab"),
-                    ("METRICS", "Metrics tab"),
+                    ("KPI METRICS", "KPI Metrics tab"),
                     ("FA", "Financials: income / balance / cash flow"),
                     ("CN", "Company news, Bloomberg CN layout"),
                     ("ANR", "Get analyst recommendations & ratings"),
