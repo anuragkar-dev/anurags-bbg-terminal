@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ANURAG TERMINAL - a Bloomberg-style terminal in Textual.
+QUALTERM. Qualterm makes investing simple. Get stock analysis, custom KPIs, valuation metrics, filings, and decades of price history in your terminal.
 
 Palette (Bloomberg-like, NOT all amber):
   black #000000 background, white #FFFFFF primary text,
@@ -149,7 +149,7 @@ def _contact_email() -> str:
 def _sec_ua() -> str:
     """Honest User-Agent with the operator's own contact address.
     Set SEC_CONTACT_EMAIL; the placeholder may be rejected by SEC."""
-    return f"AnuragTerminal/0.3 (contact: {_contact_email()})"
+    return f"Qualterm/0.4 (contact: {_contact_email()})"
 
 
 SEC_UA = _sec_ua()  # snapshot for compatibility; prefer _sec_ua()
@@ -1538,12 +1538,12 @@ def render_gf_chart(
 
 
 # ---------------------------------------------------------------- KPI
-# Qualtrim / Fiscal.ai-style company-specific metrics: the operating
+# company-specific company-specific metrics: the operating
 # numbers generic financials miss (Uber insurance reserves, AWS sales,
 # Reality Labs, Data Center revenue...), one small chart per metric,
 # each titled with its latest value + YoY change. Max ~6 charts.
 #
-# Data, free only, never invented — a KPI with no data is omitted:
+# Data, free only, never invented, a KPI with no data is omitted:
 #  - SEC EDGAR company facts API (data.sec.gov) serves standard-taxonomy
 #    concepts only: no extension concepts, no segment dimensions. Used
 #    for Adobe RPO (us-gaap:RevenueRemainingPerformanceObligation).
@@ -1881,7 +1881,7 @@ def _xbrl_parse_value(text: str, attrs: dict):
     if fmt and fmt not in _XBRL_OK_FORMATS:
         return None
     t = _html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
-    if fmt == "ixt:zerodash" or t in ("-", "--", "—", "–"):
+    if fmt == "ixt:zerodash" or t in ("-", "--", "\u2014", "\u2013"):
         return 0.0  # zero-dash means reported zero
     if not t:
         return None
@@ -2201,7 +2201,7 @@ def _mda_unit_scale(html: str, table_start: int, table_html: str):
 
 def _mda_num(tok: str):
     t = tok.replace(",", "").replace("$", "").strip()
-    if not t or t in ("--", "—", "%"):
+    if not t or t in ("--", "\u2014", "%"):
         return None
     if t.startswith("(") and t.endswith(")"):
         t = "-" + t[1:-1]
@@ -2601,7 +2601,7 @@ def _fetch_kpi_live(ticker: str) -> dict:
                         }
                     )
                 else:
-                    omitted.append(f"{label} — no {tax}:{concept} series in company facts")
+                    omitted.append(f"{label}, no {tax}:{concept} series in company facts")
                 continue
             if "mda" in spec:
                 pts = sorted(mda.get(spec["mda"], {}).items())
@@ -2617,7 +2617,7 @@ def _fetch_kpi_live(ticker: str) -> dict:
                         }
                     )
                 else:
-                    omitted.append(f"{label} — not XBRL-tagged; MD&A table parse found no data")
+                    omitted.append(f"{label}, not XBRL-tagged; MD&A table parse found no data")
                 continue
             if "take_rate" in spec:
                 num = _assemble_series(rev_points)
@@ -2645,7 +2645,7 @@ def _fetch_kpi_live(ticker: str) -> dict:
                         }
                     )
                 else:
-                    omitted.append(f"{label} — no quarterly revenue / gross bookings overlap")
+                    omitted.append(f"{label}, no quarterly revenue / gross bookings overlap")
                 continue
             assembled = _assemble_series(points_by_spec[i])
             if assembled is not None:
@@ -2661,7 +2661,7 @@ def _fetch_kpi_live(ticker: str) -> dict:
                     }
                 )
             else:
-                omitted.append(f"{label} — no XBRL series found in periodic filings")
+                omitted.append(f"{label}, no XBRL series found in periodic filings")
     generic = False
     if not series:
         series = generic_kpi_series(ticker)
@@ -2669,7 +2669,7 @@ def _fetch_kpi_live(ticker: str) -> dict:
         for entry in series:
             entry.setdefault("derived_points", [])
         if not series:
-            omitted.append("generic fallback — no yfinance financials returned")
+            omitted.append("generic fallback, no yfinance financials returned")
             partial = True
     return {
         "series": series[:6],
@@ -2768,7 +2768,7 @@ def render_kpi_chart(
             linewidth=2.6 if tui else 1.5,
         )
         yoy = _kpi_yoy(pts, s["period"])
-        title = f"{s['label']} — {_fmt_kpi_value(ys[-1], s['fmt'])}"
+        title = f"{s['label']}, {_fmt_kpi_value(ys[-1], s['fmt'])}"
         title += f"  ({yoy:+.1f}% YoY)" if yoy is not None else "  (YoY n/a)"
         if str(pts[-1][0]) in (s.get("derived_points") or []):
             title += "  (latest derived Q4)"
@@ -2793,7 +2793,7 @@ def render_kpi_chart(
         ax.axis("off")
     if not tui:
         fig.suptitle(
-            f"{ticker} KPI  --  company-specific metrics (Qualtrim-style)",
+            f"{ticker} KPI  --  company-specific metrics",
             color=YELLOW,
             fontsize=12,
             x=0.02,
@@ -2806,15 +2806,15 @@ def render_kpi_chart(
 
 
 # ---------------------------------------------------------------- FC
-# Fiscal.ai-style chart cards: drawdown from all-time high, historical
+# Qualterm chart cards: drawdown from all-time high, historical
 # trailing P/E (+ current forward P/E), P/S, P/B, EV/EBITDA, quarterly
 # revenue / EPS / FCF bars with YoY labels, margin lines, share count,
 # dividend yield, book value per share. One PNG, 3x4 grid of cards,
-# each card titled with its latest value + change, Fiscal.ai layout
+# each card titled with its latest value + change, Qualterm layout
 # (title, big latest value, clean axes, y-grid only) on the Bloomberg
 # palette.
 #
-# Data, free only, never invented — a chart with no data is omitted and
+# Data, free only, never invented, a chart with no data is omitted and
 # listed as omitted:
 #  - Price: yfinance full history, split-adjusted close (not dividend
 #    adjusted). Drawdown is vs the running all-time closing high.
@@ -3474,7 +3474,7 @@ _FC_TUI = False  # set by render_fiscal_chart under the render lock
 
 
 def _fc_card(ax, title: str, subtitle: str, sub_color: str = WHITE):
-    """Fiscal.ai-style card header: title, big latest value, clean axes."""
+    """Qualterm card header: title, big latest value, clean axes."""
     ax.set_facecolor("#0A0A0A")
     if _FC_TUI:
         # No baked text at half-cell resolution; native caption
@@ -3605,9 +3605,9 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
 
 @_render_locked
 def render_fiscal_chart(
-    ticker: str, data: dict, out_path: Path, tui: bool = False
+    ticker: str, data: dict, out_path: Path, tui: bool = False, view: str = "fundamentals"
 ) -> tuple[Path, list[str]]:
-    """Fiscal.ai-style chart grid (max 12 cards). Returns
+    """Qualterm chart grid for one tab (fundamentals or metrics). Returns
     (png_path, table_lines) where table_lines carry each card's latest
     value, source, and the omitted list."""
     import matplotlib.pyplot as plt
@@ -3983,9 +3983,21 @@ def render_fiscal_chart(
     else:
         omitted.append("Book value per share (equity history too thin)")
 
+    metric_titles = {
+        "Drawdown from all-time high",
+        "P/E (trailing)",
+        "Price / sales (TTM)",
+        "Price / book",
+        "ROE (TTM)",
+        "EV/EBITDA",
+    }
+    if view == "metrics":
+        cards = [c for c in cards if c[0] in metric_titles]
+    elif view == "fundamentals":
+        cards = [c for c in cards if c[0] not in metric_titles]
     cards = cards[:12]
     if not cards:
-        raise ValueError("no Fiscal-style charts could be built from available data")
+        raise ValueError(f"no Qualterm {view} charts could be built from available data")
     cols = 3
     rows = (len(cards) + cols - 1) // cols
     fig, axes = plt.subplots(
@@ -3998,7 +4010,7 @@ def render_fiscal_chart(
         ax.axis("off")
     if not tui:
         fig.suptitle(
-            f"{ticker} FC  --  Fiscal.ai-style charts"
+            f"{ticker} {view.title()}  --  Qualterm"
             "  (price: yfinance split-adj close; fundamentals: SEC EDGAR XBRL)",
             color=YELLOW,
             fontsize=13,
@@ -4013,7 +4025,7 @@ def render_fiscal_chart(
     if data.get("partial"):
         lines.append("  Note: fundamentals fetch was partial; result cached only briefly.")
     if omitted:
-        lines.append("  Omitted (no reliable data — not invented):")
+        lines.append("  Omitted (no reliable data, not invented):")
         lines.extend(f"  - {o}" for o in omitted)
     return out_path, lines
 
@@ -4232,17 +4244,18 @@ HELP_TEXT = """COMMANDS  (case-insensitive, type in the top command line, Enter 
                            52w high, 1M/3M, rel volume, ATR)
   <TICKER> GF              fundamentals graph: revenue / net income / EPS /
                            margins (quarterly, annual if unavailable)
-  <TICKER> KPI             company-specific metrics (Qualtrim/Fiscal.ai style):
+  <TICKER> KPI             company-specific metrics:
                            UBER insurance reserves, gross bookings, trips,
                            MAPC, take rate; AMZN AWS/ads; META Reality Labs;
                            NVDA Data Center/Gaming; GOOG YouTube/Cloud;
                            AVGO segments; ADBE RPO. SEC EDGAR XBRL + MD&A.
-  <TICKER> FC              Fiscal.ai-style charts: drawdown from all-time
-                           high, historical trailing P/E (+ current forward
-                           P/E), P/S, P/B, EV/EBITDA (ROE for banks),
-                           quarterly revenue/EPS/FCF bars with YoY labels,
-                           margins, share count, dividend yield, book value
-                           per share. yfinance price + SEC EDGAR XBRL.
+  <TICKER> FC              Fundamentals tab: quarterly revenue/EPS/FCF
+                           bars with YoY labels, margins, share count,
+                           dividend yield, book value per share.
+                           yfinance price + SEC EDGAR XBRL.
+  <TICKER> METRICS         Metrics tab: drawdown from all-time high,
+                           historical trailing P/E (+ current forward
+                           P/E), P/S, P/B, EV/EBITDA (ROE for banks).
   <TICKER> DES             company description, market data, short interest
                            (Nasdaq) + daily short volume (FINRA)
   <TICKER> FA              financials (annual income / balance / cash flow)
@@ -4622,7 +4635,7 @@ class TerminalApp(App):
             # BEFORE mutating header/ticker state.
             ticker = parts[0]
             fn = parts[1] if len(parts) > 1 else "GP"
-            known = ("GP", "GF", "KPI", "FC", "FISCAL", "DES", "FA", "CN", "ANR", "HCP")
+            known = ("GP", "GF", "KPI", "FC", "FUND", "METRICS", "DES", "FA", "CN", "ANR", "HCP")
             if not _valid_ticker(ticker):
                 self._log(f"Invalid ticker {ticker!r}. Type HELP.")
                 return
@@ -4630,7 +4643,7 @@ class TerminalApp(App):
                 self._log(f"Unknown function '{fn}' for {ticker}. Type HELP.")
                 return
             self._hide_world()
-            if fn in ("GP", "GF", "KPI", "FC", "FISCAL"):
+            if fn in ("GP", "GF", "KPI", "FC", "FUND", "METRICS"):
                 self._hide_chart()  # never leave the prior chart up
             else:
                 self._hide_chart()
@@ -4642,8 +4655,10 @@ class TerminalApp(App):
                 await self._cmd_fundamentals(ticker)
             elif fn == "KPI":
                 await self._cmd_kpi(ticker)
-            elif fn in ("FC", "FISCAL"):
-                await self._cmd_fiscal(ticker)
+            elif fn in ("FC", "FUND"):
+                await self._cmd_fiscal(ticker, view="fundamentals")
+            elif fn == "METRICS":
+                await self._cmd_fiscal(ticker, view="metrics")
             elif fn == "DES":
                 await self._cmd_des(ticker)
             elif fn == "FA":
@@ -4773,7 +4788,7 @@ class TerminalApp(App):
             chart_ok = False
         head = Text()
         head.append(f"KPI {ticker}", style=f"bold {YELLOW}")
-        head.append("  --  company-specific metrics (Qualtrim / Fiscal.ai style)\n", style=WHITE)
+        head.append("  --  company-specific metrics (company-specific)\n", style=WHITE)
         if data.get("generic"):
             head.append(
                 "  (no curated XBRL metrics for this ticker: showing largest financial items)\n",
@@ -4820,30 +4835,32 @@ class TerminalApp(App):
         omitted = data.get("omitted", [])
         if omitted:
             self._log_lines(
-                ["  Omitted (no data in SEC EDGAR XBRL / yfinance — not invented):"]
+                ["  Omitted (no data in SEC EDGAR XBRL / yfinance, not invented):"]
                 + [f"  - {o}" for o in omitted]
             )
 
-    async def _cmd_fiscal(self, ticker: str):
-        self._log(f"FC {ticker} -- Fiscal.ai-style charts (yfinance + SEC EDGAR XBRL)...")
+    async def _cmd_fiscal(self, ticker: str, view: str = "fundamentals"):
+        self._log(f"{view.title()} {ticker} -- Qualterm (yfinance + SEC EDGAR XBRL)...")
         data = await asyncio.to_thread(fetch_fiscal, ticker)
         png = _unique_png(ticker, "fc")
         try:
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-            _, lines = await asyncio.to_thread(render_fiscal_chart, ticker, data, png)
+            _, lines = await asyncio.to_thread(render_fiscal_chart, ticker, data, png, view=view)
             chart_ok = True
         except Exception as e:
             self._hide_chart()
-            self._log(f"FC {ticker}: chart render failed ({e}); no ASCII fallback is used.")
+            self._log(
+                f"{view.title()} {ticker}: chart render failed ({e}); no ASCII fallback is used."
+            )
             chart_ok = False
             lines = []
         if chart_ok:
             head = Text()
-            head.append(f"FC {ticker}", style=f"bold {YELLOW}")
-            head.append("  --  Fiscal.ai-style charts\n", style=WHITE)
+            head.append(f"{view.title()} {ticker}", style=f"bold {YELLOW}")
+            head.append("  --  Qualterm\n", style=WHITE)
             self._log(head)
             cap = Text()
-            cap.append(f"{ticker} FC Fiscal.ai-style charts", style=f"bold {YELLOW}")
+            cap.append(f"{ticker} {view.title()} | Qualterm", style=f"bold {YELLOW}")
             cap.append(
                 "  price: yfinance split-adj close; fundamentals: SEC EDGAR XBRL"
                 "  |  latest values in log below",
@@ -4860,10 +4877,13 @@ class TerminalApp(App):
                     style=WHITE,
                 )
             shown = await self._show_rendered(
-                png, cap, 42, lambda out: render_fiscal_chart(ticker, data, out, tui=True)
+                png,
+                cap,
+                42,
+                lambda out: render_fiscal_chart(ticker, data, out, tui=True, view=view),
             )
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
-            self._log_lines([f"FC {ticker} -- latest values"] + lines)
+            self._log_lines([f"{view.title()} {ticker} -- latest values"] + lines)
 
     async def _cmd_des(self, ticker: str):
         # Independent fetches concurrently; short blocks render even
@@ -4973,7 +4993,7 @@ class TerminalApp(App):
                     f"{prior['settlement_date']}: {prior['interest']:,}  ({chg_pct:+.1f}%)",
                 )
             t.append(
-                f"  [Nasdaq, settlement {latest['settlement_date']} — twice-monthly, "
+                f"  [Nasdaq, settlement {latest['settlement_date']}, twice-monthly, "
                 "lags ~2 weeks, not live]\n",
                 style=MUTED,
             )
@@ -4992,7 +5012,7 @@ class TerminalApp(App):
                 prior = int(prior_v)
                 chg_pct = (shares_short / prior - 1) * 100
                 _line("Prior month", f"{prior:,}  ({chg_pct:+.1f}%)")
-            t.append("  [yfinance fallback — settlement date unknown]\n", style=MUTED)
+            t.append("  [yfinance fallback, settlement date unknown]\n", style=MUTED)
         else:
             t.append(
                 "  Short interest unavailable (Nasdaq API failed, no yfinance data).\n", style=MUTED
@@ -5008,7 +5028,7 @@ class TerminalApp(App):
                 "Short % of volume", f"{pct:.1f}%" if pct is not None else "n/a (zero total volume)"
             )
             t.append(
-                f"  [FINRA daily short sale file, {sv['file_date']} — 1-day-lag flow data "
+                f"  [FINRA daily short sale file, {sv['file_date']}, 1-day-lag flow data "
                 "(shares shorted that day), not the outstanding short position]\n",
                 style=MUTED,
             )
@@ -5024,7 +5044,8 @@ class TerminalApp(App):
                     ("GP", "Price chart with candles + technicals"),
                     ("GF", "Fundamentals graph"),
                     ("KPI", "Company-specific metrics"),
-                    ("FC", "Fiscal.ai-style charts"),
+                    ("FC", "Fundamentals tab"),
+                    ("METRICS", "Metrics tab"),
                     ("FA", "Financials: income / balance / cash flow"),
                     ("CN", "Company news, Bloomberg CN layout"),
                     ("ANR", "Get analyst recommendations & ratings"),
@@ -5111,7 +5132,7 @@ class TerminalApp(App):
 
     def _news_section(self, title: str, items: list[dict], start: int = 1) -> Text:
         """Numbered news rows: orange headline, white source code + time
-        right-aligned. Width 118 (pilot screen) — headlines wrap."""
+        right-aligned. Width 118 (pilot screen), headlines wrap."""
         width = 118
         t = Text()
         t.append(title + "\n", style=f"bold {YELLOW}")

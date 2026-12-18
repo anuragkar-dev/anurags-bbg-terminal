@@ -3,9 +3,9 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "anurags-bbg-terminal"
+name = "qualterm"
 version = "0.4.0"
-description = "A Bloomberg-style terminal in Python (Textual): amber-on-black TUI with charts, news, and SMA backtests. Vibe-coded with Muse from a single prompt; see README for the full original prompt."
+description = "Qualterm makes investing simple. Get stock analysis, custom KPIs, valuation metrics, filings, and decades of price history in your terminal."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
@@ -49,6 +49,7 @@ research = [
 ]
 
 [project.scripts]
+qualterm = "main:main"
 anurag-terminal = "main:main"
 
 [tool.setuptools]

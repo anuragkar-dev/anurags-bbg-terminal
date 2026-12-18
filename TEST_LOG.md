@@ -1,11 +1,11 @@
-# TEST LOG — Bloomberg-style terminal
+# TEST LOG, Bloomberg-style terminal
 
-Build date: Dec 10, 2026 (VM time ~04:00–04:20 UTC; Dec 9, 23:00–23:20 EST).
-Rebuild date: Dec 10, 2026, ~19:30–20:00 UTC (14:30–15:00 EST).
-v0.3.0 date: Dec 10, 2026, ~20:00–20:45 UTC (15:00–15:45 EST).
+Build date: Dec 10, 2026 (VM time ~04:00-04:20 UTC; Dec 9, 23:00-23:20 EST).
+Rebuild date: Dec 10, 2026, ~19:30-20:00 UTC (14:30-15:00 EST).
+v0.3.0 date: Dec 10, 2026, ~20:00-20:45 UTC (15:00-15:45 EST).
 All prices below are live fetches from that run, not hardcoded values.
 v0.4.0 date: Dec 11, 2026 (audit fixes; offline verification only in
-that phase — see the v0.4.0 entry).
+that phase, see the v0.4.0 entry).
 
 ## Live pilot 97/102 and regression fixes (Dec 11, 2026)
 
@@ -99,7 +99,7 @@ calls, not a full pilot re-run; Dec 11, 2026):
   pilot also gained checks for NVDA Edge Computing (and no stale
   Gaming series) and NVDA FC P/S, P/B, EV/EBITDA presence.
 
-## v0.4.0 (Dec 11, 2026) — audit fixes
+## v0.4.0 (Dec 11, 2026), audit fixes
 
 A read-only audit of v0.3.0 (backtest, GP technicals, KPI/XBRL/FC
 pipeline, concurrency/Textual, input/security/privacy, data
@@ -213,16 +213,16 @@ Verification in this phase (offline only):
   (also via `python pilot_test.py --offline`, exit 0).
 - `ruff check .` and `ruff format --check .`: clean (venv ruff
   0.17.6; CI pins 0.14.2 to match pre-commit).
-- **The full live pilot was not run in this phase** — it is run
+- **The full live pilot was not run in this phase**, it is run
   separately against live data, and its result belongs in a
   follow-up entry, not claimed here. No live backtest table is
   published for v0.4.0 until that run happens; the README table was
   removed as superseded rather than updated with unverified
   numbers.
 
-## v0.3.0 (Dec 10, 2026) — KPI, DES rebuild, pinned header
+## v0.3.0 (Dec 10, 2026), KPI, DES rebuild, pinned header
 
-What changed: new `KPI` command (Qualtrim / Fiscal.ai-style
+What changed: new `KPI` command (company-specific
 company-specific metrics from SEC EDGAR XBRL, one small chart per metric,
 max 6), DES rebuilt to the Bloomberg DES screen with Nasdaq short interest
 + FINRA daily short volume, pinned active-ticker header (price, $ and %
@@ -239,34 +239,34 @@ data cached 24h per ticker in `kpi_cache/`.
   the filing inline-XBRL instances (10-K/10-Q primary .htm) directly with
   a stdlib regex parser (contexts, `ix:nonFraction` facts, segment
   dimensions).
-- **UBER KPI — all 5 render, 0 omitted.** Insurance reserves 9 pts,
+- **UBER KPI, all 5 render, 0 omitted.** Insurance reserves 9 pts,
   latest 2026-09-30 $13.709B (current $4.220B + non-current $9.489B, Q3
   2026 10-Q filed Nov 4, 2026); Gross bookings 12 pts, latest $59.819B;
-  Trips 11 pts, latest 4.061B (Q4s derived as annual minus Q1–Q3:
+  Trips 11 pts, latest 4.061B (Q4s derived as annual minus Q1-Q3:
   2024-12-31 3,068M = 11,273 − (2,572+2,765+2,868); 2025-12-31 3,751M);
   MAPC 9 pts, latest 215M (Q4 gaps: MAPC is a monthly average, not
   additive, so its Q4s are not derived); Take rate 11 pts, latest 24.7%
   (14,766/59,819), YoY −8.8%.
-- **NVDA KPI — 4 render, 0 omitted.** Data Center 11 pts, latest
+- **NVDA KPI, 4 render, 0 omitted.** Data Center 11 pts, latest
   2026-10-25 $107.610B (Q3 FY27; quarterly values reconcile exactly to
   the FY26 annual $193.737B); Gaming 8 pts, latest 2026-01-25 $3.727B;
   Professional Visualization 8 pts, latest $1.321B; Automotive 8 pts,
   latest $604M. NVDA's FY27 10-Qs tag only Data Center by market platform
   (verified: 0 GamingMember facts in the Q3 FY27 10-Q instance), so the
   other platforms end at FY26 Q4.
-- **AMZN KPI — 6 render, 0 omitted.** AWS net sales 11 pts quarterly,
+- **AMZN KPI, 6 render, 0 omitted.** AWS net sales 11 pts quarterly,
   latest 2026-09-30 $45.984B; AWS operating income 11 pts, $17.773B;
   Advertising services revenue 4 pts ANNUAL, latest 2025-12-31 $68.635B
   (Amazon's 10-Qs do not tag it quarterly); Online stores 11 pts,
   $68.470B; Third-party seller services 11 pts, $46.492B; Subscription
   services 11 pts, $14.006B.
-- **META KPI — 4 render, 0 omitted.** Family of Apps revenue 11 pts,
+- **META KPI, 4 render, 0 omitted.** Family of Apps revenue 11 pts,
   latest 2026-09-30 $64.158B; FoA operating income 11 pts, $17.117B;
   Reality Labs revenue 11 pts, $443M; Reality Labs operating loss 11 pts,
   −$4.129B.
-- **GOOG KPI — 2 render, 0 omitted.** YouTube advertising revenue 11 pts,
+- **GOOG KPI, 2 render, 0 omitted.** YouTube advertising revenue 11 pts,
   latest 2026-09-30 $11.207B; Google Cloud revenue 11 pts, $30.709B.
-- **ADBE KPI — 2 render, 0 omitted.** Remaining performance obligations
+- **ADBE KPI, 2 render, 0 omitted.** Remaining performance obligations
   12 pts quarterly, latest 2026-08-28 $22.16B (company facts API);
   Digital Media segment revenue 8 pts quarterly, latest 2025-11-28
   $4.618B.
@@ -285,7 +285,7 @@ data cached 24h per ticker in `kpi_cache/`.
 
 ### KPI chart verification (opened the PNGs, not just checked they exist)
 
-- `screenshots/uber-kpi.png` (119,857 bytes): 5 real charts — Insurance
+- `screenshots/uber-kpi.png` (119,857 bytes): 5 real charts, Insurance
   reserves $13.71B (+15.4% YoY), Gross bookings $59.82B (+20.3% YoY),
   Trips 4.06B (+15.6% YoY), MAPC 215.0M (+13.8% YoY), Take rate 24.7%
   (−8.8% YoY). Y-axes in $B / $M / %, grid, black background. **Pass.**
@@ -302,7 +302,7 @@ data cached 24h per ticker in `kpi_cache/`.
    joining `taxonomy:concept` when resolving the map.
 2. Y-axis formatter late-binding closure: the `FuncFormatter` lambda
    captured the loop variable, so every axis was formatted with the last
-   series' fmt — money axes showed `1400000000.0%`. Fixed by binding the
+   series' fmt, money axes showed `1400000000.0%`. Fixed by binding the
    fmt as a default argument.
 3. YoY computed by index (`pts[-5]`) mislabelled a 5-quarter change as
    YoY for series with Q4 gaps (MAPC showed +19.4% instead of +13.8%).
@@ -333,7 +333,7 @@ data cached 24h per ticker in `kpi_cache/`.
   registered, quote populated. After `NVDA DES`: header still NVDA,
   ` NVDA 126.10  -6.72 (-5.06%)` (price updated by the 5s tick).
   After `HELP`: header still NVDA. **Pass.**
-- 12 consecutive 5s-interval `_quote('NVDA')` fetches: 0 failures — no
+- 12 consecutive 5s-interval `_quote('NVDA')` fetches: 0 failures, no
   Yahoo throttling at this polling rate.
 - Pilot bug (not an app bug): the HELP `$`/`%` check regex was written
   with double backslashes inside a raw string (`r'\\d'`), which can never
@@ -378,10 +378,10 @@ buggy check.
 - `ruff format main.py pilot_test.py` + `ruff check main.py pilot_test.py`
   clean; `ruff format --check` clean.
 
-## Rebuild (Dec 10, 2026) — Bloomberg-look, real charts
+## Rebuild (Dec 10, 2026), Bloomberg-look, real charts
 
 What changed: palette (black/white/yellow/orange/green/red/blue, gray
-borders — no more all-amber), GP/GF now render real matplotlib charts
+borders, no more all-amber), GP/GF now render real matplotlib charts
 shown via textual-image half-cells, CN redesigned to the Bloomberg CN
 layout, new GF/ANR/HCP commands, GP technicals strip. Backtest engine
 untouched.
@@ -395,12 +395,12 @@ untouched.
 
 `mplfinance` was NOT installed: `pip index versions mplfinance` returned
 "No matching distribution found" on this VM, so candles are drawn by hand
-with matplotlib (rectangles + wicks). Verified visually — see below.
+with matplotlib (rectangles + wicks). Verified visually, see below.
 
 ### Image-rendering path (why half-cells)
 
 textual-image's auto `Image` widget picks TGP/Sixel when a TTY supports
-it, half-cells on a plain TTY, and **unicode** when stdout is not a TTY —
+it, half-cells on a plain TTY, and **unicode** when stdout is not a TTY -
 which is exactly the case under `textual serve` and in the headless pilot.
 Unicode blocks as a graph is what the user rejected, so the app uses
 `HalfcellImage` explicitly: colored half-block characters, which render in
@@ -411,10 +411,10 @@ saved and its path printed.
 
 - `screenshots/nvda-gp.png` (53,970 bytes): real green/red candles with
   wicks, volume bars, SMA20 yellow / SMA50 blue / SMA200 orange, grid,
-  black background. Last 60 sessions, NVDA 09/17–12/10/2026. **Pass.**
+  black background. Last 60 sessions, NVDA 09/17-12/10/2026. **Pass.**
 - `screenshots/nvda-gf.png` (47,187 bytes): quarterly revenue (blue) and
   net income (green) bars, net margin (white) + gross margin (orange)
-  lines, last 5 quarters (2025-07 to 2026-07 — that is all yfinance
+  lines, last 5 quarters (2025-07 to 2026-07, that is all yfinance
   returns). **Pass.**
 - In-TUI rendering verified via the pilot SVG (`screenshots/nvda-gp.svg`,
   765,744 bytes): 3,068 half-cell `▀` characters and 3,198 fill attributes
@@ -423,8 +423,8 @@ saved and its path printed.
 
 ### Technicals verification (NVDA, Dec 10, 2026, live data)
 
-- SMA 20/50/200: 147.69 / 186.92 / 200.53 — price below all three.
-- 50 vs 200: **death cross 9 sessions ago (2026-11-27)** — correctly
+- SMA 20/50/200: 147.69 / 186.92 / 200.53, price below all three.
+- 50 vs 200: **death cross 9 sessions ago (2026-11-27)**, correctly
   detected as a flip within the last 20 sessions.
 - Distance to SMA200: -36.9%. RSI(14): 31.4 (neutral).
   MACD daily -15.11 / sig -14.76 (hist -0.35); MACD weekly -16.99 / sig
@@ -459,7 +459,7 @@ Full log text per command is in `screenshots/pilot-*.txt`.
 
 Removing and remounting a `HalfcellImage` on every GP/GF call left
 Textual's pilot idle-wait (`_wait_for_screen`) timing out after the
-second chart — the app itself worked (output was in the log), but the
+second chart, the app itself worked (output was in the log), but the
 screen never went idle. Fix: one persistent `HalfcellImage` widget is
 composed once and reused by setting `.image` on each chart. Verified:
 GP → GP → GF in sequence now all pass with the idle-wait returning in
@@ -519,7 +519,7 @@ in the app's data layer; the workaround is documented in `main.py`.
 - `fetch_description('NVDA')`: "NVIDIA Corporation", summary starts "NVIDIA Corporation operates as a data center scale AI infrastructure company...".
 - `fetch_financials('NVDA')`: income statement shape (37, 5).
 - `fetch_news('NVDA')`: 10 headlines via yfinance, incl. "Nvidia lists losing Jensen Huang, investigations as new risk factors in delayed 10-Q filing" and "Nvidia board cuts CEO Jensen Huang's salary to $1 amid investigations".
-- `fetch_world()`: all 12 rows returned via yfinance — S&P 500 7,258.07 (+0.01%), Dow 50,735.20 (-0.01%), Nasdaq 24,063.38 (+0.16%), Russell 2,734.85 (+0.68%), ES=F 7,217.50 (-0.61%), NQ=F 26,604.75 (-0.41%), EUR/USD 1.09 (+0.19%), GBP/USD 1.30 (+0.17%), USD/JPY 161.11 (+0.23%), 10Y 4.94 (-1.34%), BTC 48,878.87 (+3.34%), ETH 1,481.60 (+3.69%).
+- `fetch_world()`: all 12 rows returned via yfinance, S&P 500 7,258.07 (+0.01%), Dow 50,735.20 (-0.01%), Nasdaq 24,063.38 (+0.16%), Russell 2,734.85 (+0.68%), ES=F 7,217.50 (-0.61%), NQ=F 26,604.75 (-0.41%), EUR/USD 1.09 (+0.19%), GBP/USD 1.30 (+0.17%), USD/JPY 161.11 (+0.23%), 10Y 4.94 (-1.34%), BTC 48,878.87 (+3.34%), ETH 1,481.60 (+3.69%).
 - `fetch_eco()` with no `FRED_API_KEY`: returns "FRED_API_KEY is not set" + instructions, no invented events. **Pass (by design).**
 - `backtest_sma('NVDA', 50, 200)`: 2,512 bars, 2016-12-12 → 2026-12-09, 8 trades, split 2023-12-07, source yfinance, vectorbt available: True.
   - In-sample rule: CAGR +44.85%, MDD -37.59%, Sharpe 1.13, TotRet +1228.87%
@@ -558,12 +558,12 @@ the pilot now reads the RichLog strips (`log.lines[i].text`) and uses
 
 ## Failures / fallbacks (summary)
 
-1. Yahoo first fetch timed out / 429'd once — transient; retry + chart-API fallback cover it.
-2. Stooq blocked by JS challenge — not used.
-3. Binance / ccxt geo-blocked — crypto falls back to yfinance.
-4. FRED key not set — ECO reports that, no invented calendar.
+1. Yahoo first fetch timed out / 429'd once, transient; retry + chart-API fallback cover it.
+2. Stooq blocked by JS challenge, not used.
+3. Binance / ccxt geo-blocked, crypto falls back to yfinance.
+4. FRED key not set, ECO reports that, no invented calendar.
 5. OpenBB installed but not used as the data path (yfinance direct is the verified path); documented in README.
-6. Screenshot is SVG, not PNG — no SVG→PNG converter on this VM.
+6. Screenshot is SVG, not PNG, no SVG→PNG converter on this VM.
 
 ## Chart readability fix (Dec 17, 2026)
 
@@ -571,7 +571,7 @@ Flagged from a live AVGO KPI screenshot: command/status bars sharp,
 chart panel pixelated, all baked titles/axis labels/legends unreadable
 (1400px PNG downscaled to ~210x56 half-cell pixels).
 
-Changes in `main.py`: (1) widget selection — auto `Image` (Sixel/TGP
+Changes in `main.py`: (1) widget selection, auto `Image` (Sixel/TGP
 full-res) only when stdout is a TTY and textual-image's cached probe
 reports graphics support; half-cells otherwise (serve/pilot never hit
 the unicode fallback); `BBG_CHART_IMAGE=halfcell|auto` override.
