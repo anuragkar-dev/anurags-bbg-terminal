@@ -604,3 +604,20 @@ only in the SVG converter's font, not in a real terminal). Full live
 pilot not re-run. Remaining limit: half-cell shapes stay chunky and
 KPI/FC axis scales live in the caption/log, not on the panels; full
 detail is the printed full-res PNG or a Sixel/TGP terminal.
+
+## KPI panel stretch fix + vintage footnote (Dec 18, 2026)
+
+Root cause of huge stretched blue bars: code, not the machine.
+`#chart_img { height: 1fr; width: 1fr; }` gave textual-image
+explicit width and height, which stretches the PNG to fill the box
+(aspect only preserved when a dimension is auto). Measured about
+24% horizontal stretch at 200x55. Fix: auto/auto with max bounds,
+centered, wrap height computed from image aspect plus caption
+lines and border. Verified pilot at 200x55, 160x45, 120x40:
+image cell aspect matches source aspect at each size.
+
+GAAP vintage footnote: prior-period XBRL values that change
+between filing vintages (over 0.5%) flag the KPI series with a
+marker and one-line note; no-cash-impact wording only when
+operating cash flow vintages are verified unchanged. Cache
+schema v5. Offline tests 50/50, Ruff clean.

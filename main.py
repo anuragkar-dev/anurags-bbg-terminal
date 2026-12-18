@@ -268,7 +268,8 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 # EBITDA (NFLX showed $30.25B on $45.18B revenue); EBITDA is now
 # computed from SEC operating income + D&A. Older caches would
 # serve the wrong series for up to 24h.
-_CACHE_SCHEMA = 4
+# v5: KPI series may carry a vintage-change footnote note.
+_CACHE_SCHEMA = 5
 _NEGATIVE_TTL_SECONDS = 300
 
 
@@ -2083,19 +2084,80 @@ def _assemble_series(points_by_key: dict):
     return None
 
 
+def _vintage_change_note(rows: list[dict], ocf_unchanged: bool = False) -> str:
+    """Footnote when a prior period value changed between filing
+    vintages (same start/end, earliest filed vs latest filed).
+    Accounting presentation changes and restatements rewrite
+    comparatives; investors should not read them as economic
+    change. Only claims no cash impact when operating cash flow
+    vintages are verified unchanged by the caller."""
+    by_period: dict = {}
+    for r in rows:
+        try:
+            end = _dt.date.fromisoformat(str(r.get("end"))[:10])
+            start = _dt.date.fromisoformat(str(r["start"])[:10]) if r.get("start") else None
+            val = float(r["val"])
+        except Exception:
+            continue
+        if not math.isfinite(val):
+            continue
+        by_period.setdefault((start, end), []).append((str(r.get("filed", "")), val))
+    worst = None
+    for (_start, end), vintages in by_period.items():
+        vintages.sort()
+        (first_filed, first_val), (last_filed, last_val) = vintages[0], vintages[-1]
+        if first_filed == last_filed or first_val == 0:
+            continue
+        pct = (last_val / first_val - 1) * 100
+        if abs(pct) < 0.5:
+            continue
+        if worst is None or abs(pct) > abs(worst[0]):
+            worst = (pct, end, last_filed)
+    if worst is None:
+        return ""
+    pct, end, last_filed = worst
+    note = (
+        f"* prior period {end} restated {pct:+.1f}% in filing of {last_filed} "
+        "vs first filed; accounting change, not new economics"
+    )
+    if ocf_unchanged:
+        note += "; operating cash flow unchanged across vintages, no cash impact"
+    return note
+
+
+def _ocf_vintages_unchanged(gaap: dict) -> bool:
+    entry = gaap.get("NetCashProvidedByUsedInOperatingActivities") or {}
+    rows = entry.get("units", {}).get("USD", [])
+    return bool(rows) and not _vintage_change_note(rows)
+
+
+def _concept_vintage_note(gaap: dict, concepts: list[str]) -> str:
+    ocf_ok = _ocf_vintages_unchanged(gaap)
+    for concept in concepts:
+        entry = gaap.get(concept) or {}
+        for rows in entry.get("units", {}).values():
+            note = _vintage_change_note(rows, ocf_unchanged=ocf_ok)
+            if note:
+                return note
+    return ""
+
+
 def _fetch_companyfacts_series(ticker: str, taxonomy: str, concept: str, unit: str = "USD"):
     """Series from data.sec.gov company facts API. Returns
-    (period_label, [(end, value)]). Deduped by (start, end) keeping
+    (period_label, [(end, value)], vintage_note). Deduped by
+    (start, end) keeping
     the latest filed value; equal-filed conflicts are omitted. The
     label comes from actual period durations/spacing, never assumed
     quarterly. Standard taxonomy only."""
     cik = _ticker_to_cik(ticker)
     if not cik:
-        return "quarterly", []
+        return "quarterly", [], ""
     data = _sec_fetch_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", timeout=30)
-    entry = data.get("facts", {}).get(taxonomy, {}).get(concept)
+    gaap = data.get("facts", {}).get(taxonomy, {})
+    entry = gaap.get(concept)
     if not entry:
-        return "quarterly", []
+        return "quarterly", [], ""
+    note = _concept_vintage_note(gaap, [concept]) if taxonomy == "us-gaap" else ""
     best: dict = {}
     conflicts: set = set()
     for v in entry.get("units", {}).get(unit, []):
@@ -2125,13 +2187,13 @@ def _fetch_companyfacts_series(ticker: str, taxonomy: str, concept: str, unit: s
         pts = sorted((e, val) for (_st, e), (_f, val, dc) in best.items() if dc == want)
         if len(pts) >= 3:
             if want == "annual":
-                return "annual", pts[-8:]
+                return "annual", pts[-8:], note
             if want == "qtr":
-                return "quarterly", pts[-12:]
+                return "quarterly", pts[-12:], note
             gaps = sorted((pts[i + 1][0] - pts[i][0]).days for i in range(len(pts) - 1))
             label = "quarterly" if gaps and gaps[len(gaps) // 2] <= 120 else "annual"
-            return label, pts[-12:]
-    return "quarterly", []
+            return label, pts[-12:], note
+    return "quarterly", [], note
 
 
 _MDA_Q_END = {"march": (3, 31), "june": (6, 30), "september": (9, 30), "december": (12, 31)}
@@ -2505,6 +2567,7 @@ def _computed_ebitda_series(ticker: str):
         "period": "annual",
         "points": [(str(e), v) for e, v in pts[-5:]],
         "source": "SEC EDGAR XBRL computed",
+        "note": _concept_vintage_note(gaap, _FC_CONCEPTS["operating_income"] + _FC_CONCEPTS["da"]),
     }
 
 
@@ -2632,11 +2695,11 @@ def _fetch_kpi_live(ticker: str) -> dict:
             if "companyfacts" in spec:
                 tax, concept = spec["companyfacts"]
                 try:
-                    period, pts = _fetch_companyfacts_series(
+                    period, pts, note = _fetch_companyfacts_series(
                         ticker, tax, concept, unit=spec.get("unit", "USD")
                     )
                 except Exception as e:
-                    period, pts = "quarterly", []
+                    period, pts, note = "quarterly", [], ""
                     partial = True
                     errors.append(f"company facts {concept} failed: {type(e).__name__}")
                 if len(pts) >= 3:
@@ -2648,6 +2711,7 @@ def _fetch_kpi_live(ticker: str) -> dict:
                             "points": [(str(e), v) for e, v in pts],
                             "derived_points": [],
                             "source": spec["source"],
+                            "note": note,
                         }
                     )
                 else:
@@ -4378,9 +4442,13 @@ Screen { background: black; color: #FFFFFF; }
 #cmd Input { background: black; color: #FFFFFF; border: none; }
 #ticker_header { dock: top; height: 1; background: black; display: none; }
 #world_panel { display: none; height: 16; border: solid #333333; background: black; padding: 0 1; }
-#chart_wrap { display: none; height: 32; border: solid #333333; background: black; }
+#chart_wrap { display: none; height: 32; border: solid #333333; background: black; align-horizontal: center; }
 #chart_caption { height: auto; padding: 0 1; background: black; }
-#chart_img { height: 1fr; width: 1fr; }
+/* auto/auto is load-bearing: textual-image only preserves aspect
+   ratio when a dimension is auto. Explicit width+height (1fr/1fr)
+   stretches the PNG to fill the box, which blew KPI panels into
+   huge wide bars on a ~200x55 terminal (Dec 18, 2026). */
+#chart_img { height: auto; width: auto; max-height: 100%; max-width: 100%; }
 #body { height: 1fr; border: solid #333333; background: black; padding: 0 1; }
 #status { dock: bottom; height: 1; background: black; color: #FFFFFF; }
 Static { background: black; color: #FFFFFF; }
@@ -4687,7 +4755,33 @@ class TerminalApp(App):
             try:
                 self.query_one("#chart_img").image = str(png_path)
                 self.query_one("#chart_caption").update(caption or "")
-                wrap.styles.height = max(18, min(rows, self.size.height - 8))
+                # Size the wrap to the image at preserved aspect:
+                # auto/auto image height follows width, so a fixed
+                # wrap height either stretched (old 1fr CSS) or
+                # overflowed. Caption lines plus border included.
+                cap_text = caption.plain if hasattr(caption, "plain") else str(caption or "")
+                cap_lines = (
+                    sum(
+                        max(1, math.ceil(len(ln) / max(40, self.size.width - 4)))
+                        for ln in cap_text.split("\n")
+                    )
+                    if cap_text
+                    else 0
+                )
+                img_rows = rows
+                try:
+                    from PIL import Image as _PILImage
+
+                    with _PILImage.open(png_path) as _im:
+                        aspect = _im.width / max(1, _im.height)
+                    # Half-cell: one cell is about twice as tall as
+                    # wide, so pixel aspect = cols / (2 * rows).
+                    img_rows = math.ceil((self.size.width - 2) / (2 * aspect))
+                except Exception:
+                    pass
+                max_img = max(10, self.size.height - 8 - cap_lines - 2)
+                img_rows = max(10, min(img_rows, rows, max_img))
+                wrap.styles.height = img_rows + cap_lines + 2
                 wrap.styles.display = "block"
                 return True
             except Exception as e:
@@ -4988,10 +5082,14 @@ class TerminalApp(App):
             derived_s = (
                 ", latest derived Q4" if str(pts[-1][0]) in (s.get("derived_points") or []) else ""
             )
+            marker = " *" if s.get("note") else ""
             lines.append(
-                f"  {s['label']:<42}{_fmt_kpi_value(pts[-1][1], s['fmt']):>12}"
+                f"  {s['label'] + marker:<42}{_fmt_kpi_value(pts[-1][1], s['fmt']):>12}"
                 f"  ({yoy_s}, {s['period']}, {pts[-1][0]}{derived_s})  [{s['source']}]"
             )
+        for s in series:
+            if s.get("note"):
+                lines.append(f"  {s['label']}: {s['note']}")
         self._log_lines(lines)
         if data.get("partial"):
             self._log("  Note: KPI fetch was partial; result cached only briefly.")
