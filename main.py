@@ -1817,6 +1817,71 @@ KPI_MAP = {
 }
 
 
+def _cf_spec(label, concept, fmt="money"):
+    return {
+        "label": label,
+        "companyfacts": ("us-gaap", concept),
+        "fmt": fmt,
+        "source": "SEC EDGAR company facts API",
+    }
+
+
+# Watchlist preset KPI packs (Anurag main stocks, Dec 18, 2026):
+# per-stock adjustments he asks repeatedly, encoded once.
+KPI_MAP.setdefault(
+    "NOW",
+    [
+        _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
+        _cf_spec("Remaining performance obligations", "RevenueRemainingPerformanceObligation"),
+        _cf_spec("Operating cash flow", "NetCashProvidedByUsedInOperatingActivities"),
+    ],
+)
+KPI_MAP.setdefault(
+    "NFLX",
+    [
+        _cf_spec("Operating cash flow", "NetCashProvidedByUsedInOperatingActivities"),
+        _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
+        _cf_spec("Content assets, net", "FiniteLivedIntangibleAssetsNet"),
+    ],
+)
+KPI_MAP.setdefault(
+    "MSFT",
+    [
+        _cf_spec("Capital expenditures", "PaymentsToAcquirePropertyPlantAndEquipment"),
+        _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
+        _cf_spec("Remaining performance obligations", "RevenueRemainingPerformanceObligation"),
+    ],
+)
+KPI_MAP.setdefault(
+    "META",
+    KPI_MAP.get("META", [])
+    + [
+        _cf_spec("Capital expenditures", "PaymentsToAcquirePropertyPlantAndEquipment"),
+        _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
+    ],
+)
+KPI_MAP.setdefault(
+    "BRKB",
+    [
+        _cf_spec("Operating cash flow", "NetCashProvidedByUsedInOperatingActivities"),
+        _cf_spec("Cash and equivalents", "CashAndCashEquivalentsAtCarryingValue"),
+    ],
+)
+KPI_MAP.setdefault(
+    "COST",
+    [
+        _cf_spec("Operating cash flow", "NetCashProvidedByUsedInOperatingActivities"),
+        _cf_spec("Capital expenditures", "PaymentsToAcquirePropertyPlantAndEquipment"),
+    ],
+)
+KPI_MAP.setdefault(
+    "DLO",
+    [
+        _cf_spec("Operating cash flow", "NetCashProvidedByUsedInOperatingActivities"),
+        _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
+    ],
+)
+
 KPI_MAP["GOOGL"] = KPI_MAP["GOOG"]  # same issuer, other share class
 
 
@@ -3006,6 +3071,19 @@ _FC_CONCEPTS = {
         "MarketableSecuritiesCurrent",
     ],
     "da": ["DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet"],
+    "sbc": ["ShareBasedCompensation"],
+    "tax": ["IncomeTaxExpenseBenefit"],
+    "pretax": [
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+    ],
+    "impairment": [
+        "AssetImpairmentCharges",
+        "GoodwillImpairmentLoss",
+        "ImpairmentOfIntangibleAssetsFinitelived",
+    ],
+    "restructuring": ["RestructuringCharges"],
+    "other_nonoperating": ["OtherNonoperatingIncomeExpense"],
 }
 
 
@@ -3511,13 +3589,24 @@ def _fc_valuation_series(data: dict) -> dict:
     (missing is omitted, never zero) and contemporaneous."""
     s = data["series"]
     monthly = _fc_monthly_close(data["price"])
-    out: dict[str, list[tuple]] = {"pe": [], "ps": [], "pb": [], "ev_ebitda": [], "div_yield": []}
+    out: dict[str, list[tuple]] = {
+        "pe": [],
+        "ps": [],
+        "pb": [],
+        "ev_ebitda": [],
+        "ev_ebit": [],
+        "adj_fcf_yield": [],
+        "div_yield": [],
+    }
     if not monthly:
         return out
     ni_ttm = _fc_ttm(s.get("net_income", []))
     rev_ttm = _fc_ttm(s.get("revenue", []))
     op_ttm = _fc_ttm(s.get("operating_income", []))
     da_ttm = _fc_ttm(s.get("da", []))
+    ocf_ttm = _fc_ttm(s.get("ocf", []))
+    capex_ttm = _fc_ttm(s.get("capex", []))
+    sbc_ttm = _fc_ttm(s.get("sbc", []))
     dividends = data.get("dividends", [])
     ev_debt_names = [
         "debt_noncurrent",
@@ -3583,6 +3672,14 @@ def _fc_valuation_series(data: dict) -> dict:
                     ev -= comp[1]
             if usable:
                 out["ev_ebitda"].append((when, ev / (op[1] + da[1])))
+                if op[1] > 0:
+                    out["ev_ebit"].append((when, ev / op[1]))
+        ocf = _fc_asof_pt(ocf_ttm, when, by_filed=True)
+        capex = _fc_asof_pt(capex_ttm, when, by_filed=True)
+        sbc = _fc_asof_pt(sbc_ttm, when, by_filed=True)
+        if sh and ocf and capex and sbc and ocf[0] == capex[0] == sbc[0] and close_enough(sh, ocf):
+            adj_fcf = ocf[1] - capex[1] - sbc[1]
+            out["adj_fcf_yield"].append((when, adj_fcf / (px * sh[1]) * 100))
         if dividends and px > 0:
             ttm_div = sum(v for d, v in dividends if when - _dt.timedelta(days=365) < d <= when)
             if ttm_div > 0:
@@ -3725,6 +3822,49 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
     if yoy is not None:
         sub += f"  ({yoy:+.1f}% YoY)"
     return sub
+
+
+def _anomaly_lines(ticker: str, s: dict) -> list[str]:
+    """Flag large one-time TTM items: impairment, restructuring,
+    other nonoperating over 2% of TTM revenue; tax rate outside
+    0-35% of pretax; NFLX operating cash flow spike consistent
+    with a one-time termination fee inflow (included in FCF per
+    Anurag rule, flagged, never silently excluded)."""
+    out = []
+    rev_ttm = _fc_ttm(s.get("revenue", []))
+    rev = rev_ttm[-1][1] if rev_ttm else None
+    labels = {
+        "impairment": "Impairment",
+        "restructuring": "Restructuring",
+        "other_nonoperating": "Other nonoperating",
+    }
+    for key, label in labels.items():
+        ttm = _fc_ttm(s.get(key, []))
+        if ttm and rev and abs(ttm[-1][1]) > 0.02 * abs(rev):
+            out.append(
+                f"  Anomaly: {label} {_fmt_compact(ttm[-1][1], money=True)} TTM to {ttm[-1][0]}"
+                f" ({abs(ttm[-1][1]) / abs(rev) * 100:.1f}% of revenue), one-time candidate"
+            )
+    tax_ttm, pre_ttm = _fc_ttm(s.get("tax", [])), _fc_ttm(s.get("pretax", []))
+    if tax_ttm and pre_ttm and pre_ttm[-1][1] > 0:
+        rate = tax_ttm[-1][1] / pre_ttm[-1][1] * 100
+        if rate < 0 or rate > 35:
+            out.append(
+                f"  Anomaly: tax {_fmt_compact(tax_ttm[-1][1], money=True)} TTM to {tax_ttm[-1][0]}"
+                f" is {rate:.1f}% of pretax, outside 0-35% band"
+            )
+    if ticker == "NFLX":
+        ocf_ttm = _fc_ttm(s.get("ocf", []))
+        if len(ocf_ttm) >= 5 and rev:
+            prior = ocf_ttm[-5][1]
+            jump = ocf_ttm[-1][1] - prior
+            if jump > 0.03 * abs(rev) and jump > 1e9:
+                out.append(
+                    f"  Anomaly: NFLX operating cash flow TTM up {_fmt_compact(jump, money=True)} YoY"
+                    " to " + str(ocf_ttm[-1][0]) + "; one-time termination fee candidate,"
+                    " included in adjusted FCF per rule, not excluded"
+                )
+    return out
 
 
 @_render_locked
@@ -3917,6 +4057,21 @@ def render_fiscal_chart(
     else:
         omitted.append("EV/EBITDA (operating income / D&A history too thin)")
 
+    for key, title, fmt, note in (
+        ("ev_ebit", "EV/EBIT", mult, "EV approx / TTM operating income, EDGAR"),
+        ("adj_fcf_yield", "Adj FCF yield", pct, "TTM (OCF - capex - SBC) / mkt cap, EDGAR"),
+    ):
+        if not is_bank and len(val.get(key, [])) >= 12:
+
+            def draw_val(ax, pts=val[key], title=title, fmt=fmt):
+                sub = _fc_line_card(ax, title, pts, fmt, color=GREEN, avg_line=True)
+                _fc_card(ax, title, sub)
+
+            cards.append((title, draw_val))
+            lines.append(f"  {title:<34}{fmt(val[key][-1][1]):>10}  [{note}]")
+        elif not is_bank:
+            omitted.append(f"{title} (history too thin)")
+
     # 6. Revenue quarterly bars with YoY labels.
     if len(s.get("revenue", [])) >= 8:
 
@@ -4000,24 +4155,31 @@ def render_fiscal_chart(
     # 9. FCF quarterly bars (non-banks) / book value per share (banks).
     if not is_bank and s.get("ocf") and s.get("capex"):
         capex_by_end = dict(s["capex"])
-        fcf = [(e, v - capex_by_end[e]) for e, v in s["ocf"] if e in capex_by_end]
+        sbc_by_end = dict(s.get("sbc", []))
+        # Adjusted FCF by default: OCF - capex - SBC. Quarters
+        # without an SBC tag are dropped, never shown unadjusted.
+        fcf = [
+            (e, v - capex_by_end[e] - sbc_by_end[e])
+            for e, v in s["ocf"]
+            if e in capex_by_end and e in sbc_by_end
+        ]
         if len(fcf) >= 8:
 
             def draw_fcf(ax, pts=fcf):
-                sub = _fc_bar_card(ax, "FCF", pts, money, color=GREEN, yoy_labels=True)
-                _fc_card(ax, "Free cash flow (quarterly)", sub)
+                sub = _fc_bar_card(ax, "Adj FCF", pts, money, color=GREEN, yoy_labels=True)
+                _fc_card(ax, "Adj FCF (quarterly)", sub)
 
-            cards.append(("Free cash flow (quarterly)", draw_fcf))
+            cards.append(("Adj FCF (quarterly)", draw_fcf))
             lines.append(
-                f"  {'FCF (quarter)':<34}{money(fcf[-1][1]):>10}  {fcf[-1][0]}"
-                "  [operating cash flow - capex, EDGAR]"
+                f"  {'Adj FCF (quarter)':<34}{money(fcf[-1][1]):>10}  {fcf[-1][0]}"
+                "  [OCF - capex - SBC, EDGAR]"
             )
         else:
-            omitted.append("FCF bars (cash-flow quarters too thin)")
+            omitted.append("Adj FCF bars (cash-flow/SBC quarters too thin)")
     elif is_bank:
         omitted.append(f"FCF (not meaningful for a {bank_label} balance sheet)")
     else:
-        omitted.append("FCF bars (operating cash flow / capex not tagged)")
+        omitted.append("Adj FCF bars (operating cash flow / capex / SBC not tagged)")
 
     # 10. Shares outstanding (diluted weighted average, quarterly).
     if len(s.get("shares_diluted", [])) >= 8:
@@ -4107,6 +4269,12 @@ def render_fiscal_chart(
     else:
         omitted.append("Book value per share (equity history too thin)")
 
+    lines.extend(_anomaly_lines(data.get("ticker", ""), s))
+    if data.get("ticker") == "UBER":
+        lines.append(
+            "  Note: UBER adj FCF does not yet deduct insurance reserve build"
+            " (custom XBRL tag, see Insurance reserves KPI); treat yield as overstated"
+        )
     metric_titles = {
         "Drawdown from all-time high",
         "P/E (trailing)",
@@ -4114,6 +4282,8 @@ def render_fiscal_chart(
         "Price / book",
         "ROE (TTM)",
         "EV/EBITDA",
+        "EV/EBIT",
+        "Adj FCF yield",
     }
     if view == "metrics":
         cards = [c for c in cards if c[0] in metric_titles]
@@ -4879,7 +5049,20 @@ class TerminalApp(App):
             # BEFORE mutating header/ticker state.
             ticker = parts[0]
             fn = parts[1] if len(parts) > 1 else "GP"
-            known = ("GP", "GF", "KPI", "FC", "FUND", "METRICS", "DES", "FA", "CN", "ANR", "HCP")
+            known = (
+                "GP",
+                "GF",
+                "KPI",
+                "FC",
+                "FUND",
+                "METRICS",
+                "VAL",
+                "DES",
+                "FA",
+                "CN",
+                "ANR",
+                "HCP",
+            )
             if not _valid_ticker(ticker):
                 self._log(f"Invalid ticker {ticker!r}. Type HELP.")
                 return
@@ -4887,7 +5070,7 @@ class TerminalApp(App):
                 self._log(f"Unknown function '{fn}' for {ticker}. Type HELP.")
                 return
             self._hide_world()
-            if fn in ("GP", "GF", "KPI", "FC", "FUND", "METRICS"):
+            if fn in ("GP", "GF", "KPI", "FC", "FUND", "METRICS", "VAL"):
                 self._hide_chart()  # never leave the prior chart up
             else:
                 self._hide_chart()
@@ -4901,8 +5084,8 @@ class TerminalApp(App):
                 tab = parts[2].lower() if len(parts) > 2 else "fundamentals"
                 tab = "metrics" if tab.startswith("met") else "fundamentals"
                 await self._cmd_kpi(ticker, tab=tab)
-            elif fn in ("FC", "FUND", "METRICS"):
-                tab = "metrics" if fn == "METRICS" else "fundamentals"
+            elif fn in ("FC", "FUND", "METRICS", "VAL"):
+                tab = "metrics" if fn in ("METRICS", "VAL") else "fundamentals"
                 self._log(f"{fn} is deprecated: merged into KPI. Showing KPI {tab} tab.")
                 await self._cmd_kpi(ticker, tab=tab)
             elif fn == "DES":

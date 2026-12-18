@@ -752,5 +752,34 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(metrics["total_return"], 0.0)
 
 
+class AnomalyTests(unittest.TestCase):
+    def test_vintage_change_note(self):
+        rows = [
+            {"start": "2024-01-01", "end": "2024-12-31", "val": 100, "filed": "2025-02-01"},
+            {"start": "2024-01-01", "end": "2024-12-31", "val": 112, "filed": "2026-02-01"},
+        ]
+        note = main._vintage_change_note(rows, ocf_unchanged=True)
+        self.assertIn("restated +12.0%", note)
+        self.assertIn("no cash impact", note)
+        self.assertEqual(main._vintage_change_note(rows[:1]), "")
+
+    def test_anomaly_lines_impairment_and_tax(self):
+        ends = [
+            dt.date(2025, 3, 31),
+            dt.date(2025, 6, 30),
+            dt.date(2025, 9, 30),
+            dt.date(2025, 12, 31),
+        ]
+        s = {
+            "revenue": [(e, 1000.0) for e in ends],
+            "impairment": [(e, 100.0) for e in ends],
+            "tax": [(e, 200.0) for e in ends],
+            "pretax": [(e, 400.0) for e in ends],
+        }
+        lines = main._anomaly_lines("TEST", s)
+        self.assertTrue(any("Impairment" in ln for ln in lines))
+        self.assertTrue(any("tax" in ln for ln in lines))
+
+
 if __name__ == "__main__":
     unittest.main()

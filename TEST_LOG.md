@@ -621,3 +621,18 @@ between filing vintages (over 0.5%) flag the KPI series with a
 marker and one-line note; no-cash-impact wording only when
 operating cash flow vintages are verified unchanged. Cache
 schema v5. Offline tests 50/50, Ruff clean.
+
+## Adjusted FCF, anomalies, VAL, watchlist presets (Dec 18, 2026)
+
+Adj FCF everywhere: quarterly card and FCF yield now deduct SBC
+(OCF - capex - SBC); quarters without SBC tags drop rather than
+show unadjusted. Valuation Metrics gains EV/EBIT and Adj FCF
+yield cards; VAL command opens Metrics. Anomaly footnotes flag
+impairment/restructuring/other nonoperating over 2% of TTM
+revenue, tax rate outside 0-35% of pretax, and NFLX OCF spike
+as termination-fee candidate included in FCF, flagged.
+Watchlist KPI preset packs added for NOW, NFLX, MSFT, BRKB,
+COST, DLO; META gains capex and SBC specs. Deferred: UBER
+insurance reserve build deduction in adj FCF (custom XBRL tag
+not in companyfacts; warning line printed, reserves KPI exists).
+Tests 52/52, Ruff clean.
