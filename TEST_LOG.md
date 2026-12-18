@@ -7,6 +7,17 @@ All prices below are live fetches from that run, not hardcoded values.
 v0.4.0 date: Dec 11, 2026 (audit fixes; offline verification only in
 that phase, see the v0.4.0 entry).
 
+## KPI EBITDA + panel legibility (Dec 18, 2026)
+
+NFLX KPI screenshot showed Normalized EBITDA $30.25B on $45.18B
+revenue and pixelated half-cell panels. Fixes: generic fallback
+excludes yfinance EBITDA aggregates and computes EBITDA from SEC
+XBRL operating income + D&A (NFLX 2025: $13.66B, verified live);
+cache schema bumped to v4. TUI KPI screen places FC and KPI parts
+side by side (wide aspect survives half-cell scaling), 2-column
+grids, thick bars for short KPI series, thicker lines. Offline
+tests 50/50, Ruff check and format clean.
+
 ## Live pilot 97/102 and regression fixes (Dec 11, 2026)
 
 The first full live pilot of v0.4.0 scored **97/102**. Failures and

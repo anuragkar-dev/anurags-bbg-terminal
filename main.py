@@ -264,10 +264,11 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
-# v3: FC rows keep the earliest filing (point-in-time) instead of the
-# latest comparative, and the NVDA KPI taxonomy changed; v2 caches
-# would serve the broken valuation/KPI series for up to 24h.
-_CACHE_SCHEMA = 3
+# v4: generic KPI fallback no longer serves yfinance Normalized
+# EBITDA (NFLX showed $30.25B on $45.18B revenue); EBITDA is now
+# computed from SEC operating income + D&A. Older caches would
+# serve the wrong series for up to 24h.
+_CACHE_SCHEMA = 4
 _NEGATIVE_TTL_SECONDS = 300
 
 
@@ -2470,16 +2471,61 @@ def _kpi_period_label(end: _dt.date, period: str) -> str:
     return end.isoformat()
 
 
+def _computed_ebitda_series(ticker: str):
+    """Annual EBITDA computed from SEC XBRL: operating income plus
+    depreciation/amortization, matched by fiscal year end. Returns a
+    KPI series dict or None. yfinance Normalized EBITDA is never
+    used: it showed NFLX at $30.25B on $45.18B revenue (Dec 18,
+    2026 screenshot), roughly double the computed $13.66B."""
+    try:
+        gaap, ok = _fc_companyfacts(ticker)
+    except Exception:
+        return None
+    if not ok:
+        return None
+
+    def annual(concepts):
+        for concept in concepts:
+            pts = {}
+            for r in _fc_rows(gaap, concept):
+                if r["start"] and 330 <= (r["end"] - r["start"]).days <= 400:
+                    pts[r["end"]] = r["val"]
+            if len(pts) >= 3:
+                return pts
+        return {}
+
+    op = annual(_FC_CONCEPTS["operating_income"])
+    da = annual(_FC_CONCEPTS["da"])
+    pts = [(e, op[e] + da[e]) for e in sorted(op) if e in da and da[e] >= 0]
+    if len(pts) < 3:
+        return None
+    return {
+        "label": "EBITDA (op inc + D&A)",
+        "fmt": "money",
+        "period": "annual",
+        "points": [(str(e), v) for e, v in pts[-5:]],
+        "source": "SEC EDGAR XBRL computed",
+    }
+
+
 def generic_kpi_series(ticker: str) -> list[dict]:
     """Generic fallback: largest income-statement + balance-sheet items
-    (annual, yfinance). Labelled as such in the output."""
+    (annual, yfinance), with EBITDA computed from SEC XBRL instead of
+    the unreliable yfinance aggregate. Labelled as such in output."""
     data = fetch_financials(ticker)
     out = []
     seen: set[str] = set()
     # Share-count rows are not money items; yfinance also repeats some
     # rows under near-identical labels (depreciation x2 for DLO).
-    skip = ("treasury", "shares")
-    for frame, want in ((data.get("income"), 3), (data.get("balance"), 3)):
+    # EBITDA rows are yfinance aggregates with no reliable definition
+    # (Normalized EBITDA was ~2x true EBITDA for NFLX); the computed
+    # SEC series below replaces them.
+    skip = ("treasury", "shares", "ebitda")
+    ebitda = _computed_ebitda_series(ticker)
+    for frame, want in (
+        (data.get("income"), 2 if ebitda else 3),
+        (data.get("balance"), 3),
+    ):
         if frame is None or frame.empty:
             continue
         frame = frame[~frame.index.duplicated(keep="first")]
@@ -2509,6 +2555,10 @@ def generic_kpi_series(ticker: str) -> list[dict]:
                         "source": "yfinance financials",
                     }
                 )
+        if ebitda and frame is data.get("income"):
+            out.append(ebitda)
+    if ebitda and not any(s["label"] == ebitda["label"] for s in out):
+        out.append(ebitda)
     return out[:6]
 
 
@@ -2739,7 +2789,7 @@ def render_kpi_chart(
     cols = 2 if n > 1 else 1
     rows = (n + cols - 1) // cols
     fig, axes = plt.subplots(
-        rows, cols, figsize=(10, 2.7 * rows + 0.3) if tui else (14, 3.6 * rows + 0.8), dpi=100
+        rows, cols, figsize=(13, 3.4 * rows + 0.3) if tui else (14, 3.6 * rows + 0.8), dpi=110
     )
     axes = [axes] if n == 1 else list(axes.flat)
     for ax, s in zip(axes, series_list):
@@ -2759,14 +2809,24 @@ def render_kpi_chart(
         else:
             plot_x, plot_y = xs, ys
         color = BLUE if s["fmt"] == "money" else GREEN if s["fmt"] == "count" else YELLOW
-        ax.plot(
-            plot_x,
-            plot_y,
-            color=color,
-            marker="o",
-            markersize=6 if tui else 4,
-            linewidth=2.6 if tui else 1.5,
-        )
+        if tui and len(pts) <= 10:
+            # Half-cell panels: thick bars read at terminal size,
+            # thin lines collapse into pixel blocks (NFLX KPI
+            # screenshot, Dec 18, 2026). Annual/quarterly KPI
+            # series are bar data anyway.
+            gaps = sorted((pts[i + 1][0] - pts[i][0]).days for i in range(len(pts) - 1))
+            width = max(20, (gaps[len(gaps) // 2] if gaps else 90) * 0.62)
+            ax.bar(xs, ys, color=[color if v >= 0 else RED for v in ys], width=width)
+            ax.axhline(0, color=GRAY, linewidth=1)
+        else:
+            ax.plot(
+                plot_x,
+                plot_y,
+                color=color,
+                marker="o",
+                markersize=6 if tui else 4,
+                linewidth=3.4 if tui else 1.5,
+            )
         yoy = _kpi_yoy(pts, s["period"])
         title = f"{s['label']}, {_fmt_kpi_value(ys[-1], s['fmt'])}"
         title += f"  ({yoy:+.1f}% YoY)" if yoy is not None else "  (YoY n/a)"
@@ -3540,7 +3600,7 @@ def _fc_line_card(ax, title, pts, fmt, color=BLUE, avg_line=False, fill=True):
             plot_y.append(v)
     else:
         plot_x, plot_y = dates, vals
-    ax.plot(plot_x, plot_y, color=color, linewidth=2.8 if _FC_TUI else 1.8)
+    ax.plot(plot_x, plot_y, color=color, linewidth=3.6 if _FC_TUI else 1.8)
     if fill:
         ax.fill_between(plot_x, plot_y, min(vals), color=color, alpha=0.10)
     if avg_line and len(vals) >= 12:
@@ -3567,7 +3627,7 @@ def _fc_bar_card(ax, title, pts, fmt, color=BLUE, yoy_labels=False):
     dates = [d for d, _ in pts]
     vals = [v for _, v in pts]
     colors = [color if v >= 0 else RED for v in vals]
-    ax.bar(dates, vals, color=colors, width=55)
+    ax.bar(dates, vals, color=colors, width=68 if _FC_TUI else 55)
     top = max(vals) if vals else 0
     bottom = min(vals) if vals else 0
     span = (top - bottom) or 1
@@ -3675,7 +3735,7 @@ def render_fiscal_chart(
         def draw_dd(ax, pts=pts, cur_dd=cur_dd, ath_price=ath_price, ath_date=ath_date):
             dates = [d for d, _ in pts]
             vals = [v for _, v in pts]
-            ax.plot(dates, vals, color=RED, linewidth=2.6 if _FC_TUI else 1.4)
+            ax.plot(dates, vals, color=RED, linewidth=3.4 if _FC_TUI else 1.4)
             ax.fill_between(dates, vals, 0, color=RED, alpha=0.22)
             ax.axhline(0, color=MUTED, linewidth=0.8)
             _fc_date_ticks(ax, dates)
@@ -3851,7 +3911,7 @@ def render_fiscal_chart(
                     [d for d, _ in mp],
                     [v for _, v in mp],
                     color=color,
-                    linewidth=2.8 if _FC_TUI else 1.8,
+                    linewidth=3.6 if _FC_TUI else 1.8,
                     label=label,
                 )
                 subs.append(f"{label} {mp[-1][1]:.1f}%")
@@ -3950,7 +4010,7 @@ def render_fiscal_chart(
                 [d for d, _ in bvps],
                 [v for _, v in bvps],
                 color=BLUE,
-                linewidth=2.8 if _FC_TUI else 1.8,
+                linewidth=3.6 if _FC_TUI else 1.8,
                 label="Book",
             )
             sub = f"Book ${bvps[-1][1]:,.2f}"
@@ -3959,7 +4019,7 @@ def render_fiscal_chart(
                     [d for d, _ in tbvps],
                     [v for _, v in tbvps],
                     color=ORANGE,
-                    linewidth=2.8 if _FC_TUI else 1.8,
+                    linewidth=3.6 if _FC_TUI else 1.8,
                     label="Tangible",
                 )
                 sub += f"  |  Tangible ${tbvps[-1][1]:,.2f}"
@@ -3998,10 +4058,13 @@ def render_fiscal_chart(
     cards = cards[:12]
     if not cards:
         raise ValueError(f"no Qualterm {view} charts could be built from available data")
-    cols = 3
+    # Half-cell TUI: 2 columns, not 3. Three columns squeezed into
+    # terminal width turned every card into pixel blocks (NFLX KPI
+    # screenshot, Dec 18, 2026).
+    cols = 2 if tui else 3
     rows = (len(cards) + cols - 1) // cols
     fig, axes = plt.subplots(
-        rows, cols, figsize=(13, 3.0 * rows + 0.4) if tui else (16, 3.1 * rows + 0.9), dpi=110
+        rows, cols, figsize=(13, 3.4 * rows + 0.4) if tui else (16, 3.1 * rows + 0.9), dpi=110
     )
     axes = list(axes.flat) if hasattr(axes, "flat") else [axes]
     for ax, (_title, draw) in zip(axes, cards):
@@ -4028,7 +4091,6 @@ def render_fiscal_chart(
         lines.append("  Omitted (no reliable data, not invented):")
         lines.extend(f"  - {o}" for o in omitted)
     return out_path, lines
-
 
 
 def render_kpi_screen(ticker, kpi_series, fc_data, out_path, tab="fundamentals", tui=False):
@@ -4059,10 +4121,26 @@ def render_kpi_screen(ticker, kpi_series, fc_data, out_path, tab="fundamentals",
     if not parts:
         raise ValueError(f"no KPI {tab} charts could be built from available data")
     imgs = [Image.open(p).convert("RGB") for p in parts]
-    width = max(i.width for i in imgs)
-    imgs = [i.resize((width, int(i.height * width / i.width))) if i.width != width else i for i in imgs]
     bar_h = 64
-    out = Image.new("RGB", (width, bar_h + sum(i.height for i in imgs)), (0, 0, 0))
+    if tui and len(imgs) == 2:
+        # Half-cell display preserves aspect ratio inside a wide,
+        # short widget: a tall stacked image shrinks to a narrow
+        # column of pixel blocks (NFLX KPI screenshot, Dec 18,
+        # 2026). Side by side keeps the combined image wide.
+        height = max(i.height for i in imgs)
+        imgs = [
+            i.resize((int(i.width * height / i.height), height)) if i.height != height else i
+            for i in imgs
+        ]
+        width = sum(i.width for i in imgs)
+        out = Image.new("RGB", (width, bar_h + height), (0, 0, 0))
+    else:
+        width = max(i.width for i in imgs)
+        imgs = [
+            i.resize((width, int(i.height * width / i.width))) if i.width != width else i
+            for i in imgs
+        ]
+        out = Image.new("RGB", (width, bar_h + sum(i.height for i in imgs)), (0, 0, 0))
     draw = ImageDraw.Draw(out)
     try:
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
@@ -4078,13 +4156,22 @@ def render_kpi_screen(ticker, kpi_series, fc_data, out_path, tab="fundamentals",
             draw.rounded_rectangle([x, 8, x + w, bar_h - 8], radius=10, fill=(255, 165, 0))
             draw.text((x + 16, 14), name, fill=(0, 0, 0), font=font)
         else:
-            draw.rounded_rectangle([x, 8, x + w, bar_h - 8], radius=10, outline=(120, 120, 120), width=2)
+            draw.rounded_rectangle(
+                [x, 8, x + w, bar_h - 8], radius=10, outline=(120, 120, 120), width=2
+            )
             draw.text((x + 16, 14), name, fill=(200, 200, 200), font=font)
         x += w + 16
     draw.text((x + 8, 20), "switch: KPI FUND | KPI METRICS", fill=(150, 150, 150), font=small)
-    y = bar_h
-    for i in imgs:
-        out.paste(i, (0, y)); y += i.height
+    if tui and len(imgs) == 2:
+        x = 0
+        for i in imgs:
+            out.paste(i, (x, bar_h))
+            x += i.width
+    else:
+        y = bar_h
+        for i in imgs:
+            out.paste(i, (0, y))
+            y += i.height
     out.save(out_path)
     for p in parts:
         p.unlink(missing_ok=True)
@@ -4600,7 +4687,7 @@ class TerminalApp(App):
             try:
                 self.query_one("#chart_img").image = str(png_path)
                 self.query_one("#chart_caption").update(caption or "")
-                wrap.styles.height = max(18, min(rows, self.size.height - 14))
+                wrap.styles.height = max(18, min(rows, self.size.height - 8))
                 wrap.styles.display = "block"
                 return True
             except Exception as e:
@@ -4856,7 +4943,12 @@ class TerminalApp(App):
             chart_ok = False
         head = Text()
         head.append(f"KPI {ticker}", style=f"bold {YELLOW}")
-        head.append(f"  [Fundamentals]  Metrics\n" if tab == "fundamentals" else f"  Fundamentals  [Metrics]\n", style=WHITE)
+        head.append(
+            "  [Fundamentals]  Metrics\n"
+            if tab == "fundamentals"
+            else "  Fundamentals  [Metrics]\n",
+            style=WHITE,
+        )
         if data.get("generic"):
             head.append(
                 "  (no curated XBRL metrics for this ticker: showing largest financial items)\n",
@@ -4882,7 +4974,10 @@ class TerminalApp(App):
             cap.append("\n" + "  |  ".join(parts), style=WHITE)
             kpi_rows = 24 + 6 * ((len(series) + 1) // 2)
             shown = await self._show_rendered(
-                png, cap, kpi_rows, lambda out: render_kpi_screen(ticker, series, fc_data, out, tab=tab, tui=True)
+                png,
+                cap,
+                kpi_rows,
+                lambda out: render_kpi_screen(ticker, series, fc_data, out, tab=tab, tui=True),
             )
             self._log(f"Chart PNG: {png}" + ("" if shown else "  (open it to view full-res)"))
         lines = [f"KPI {ticker} -- latest values"]
