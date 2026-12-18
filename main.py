@@ -100,6 +100,7 @@ try:
     # BBG_CHART_IMAGE=halfcell forces half-cells; =auto forces the
     # auto widget (only sensible on a graphics-capable TTY).
     _chart_env = os.environ.get("BBG_CHART_IMAGE", "").strip().lower()
+    CHART_PROBE_ERROR = ""
     if _chart_env == "auto":
         ChartImage = _AutoImage
         CHART_RENDER_MODE = "auto (forced)"
@@ -117,12 +118,14 @@ try:
                 if _caps.sixel or _caps.tgp:
                     ChartImage = _AutoImage
                     CHART_RENDER_MODE = "sixel" if _caps.sixel else "tgp"
-            except Exception:
-                pass  # probe failure: half-cells render everywhere
+            except Exception as _probe_e:
+                # Never swallow: surfaced in status bar and mount log.
+                CHART_PROBE_ERROR = f"{type(_probe_e).__name__}: {_probe_e}"
 except Exception:  # pragma: no cover - chart PNG still saved + path printed
     HalfcellImage = None
     ChartImage = None
     CHART_RENDER_MODE = "none"
+    CHART_PROBE_ERROR = "textual-image import failed"
 
 # ---------------------------------------------------------------- palette
 BLACK = "#000000"
@@ -1869,14 +1872,10 @@ KPI_MAP.setdefault(
         _cf_spec("Remaining performance obligations", "RevenueRemainingPerformanceObligation"),
     ],
 )
-KPI_MAP.setdefault(
-    "META",
-    KPI_MAP.get("META", [])
-    + [
-        _cf_spec("Capital expenditures", "PaymentsToAcquirePropertyPlantAndEquipment"),
-        _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
-    ],
-)
+KPI_MAP["META"] = KPI_MAP.get("META", []) + [
+    _cf_spec("Capital expenditures", "PaymentsToAcquirePropertyPlantAndEquipment"),
+    _cf_spec("Stock-based compensation", "ShareBasedCompensation"),
+]
 KPI_MAP.setdefault(
     "BRKB",
     [
@@ -1900,6 +1899,8 @@ KPI_MAP.setdefault(
 )
 
 KPI_MAP["GOOGL"] = KPI_MAP["GOOG"]  # same issuer, other share class
+KPI_MAP["BRK-B"] = KPI_MAP["BRKB"]
+KPI_MAP["BRK.B"] = KPI_MAP["BRKB"]
 
 
 def _xbrl_parse_contexts(html: str) -> dict:
@@ -2350,6 +2351,8 @@ def _fetch_companyfacts_series(ticker: str, taxonomy: str, concept: str, unit: s
         if not math.isfinite(val):
             continue
         dc = _dur_class(start, end)
+        if dc == "other" and start is not None and 160 <= (end - start).days <= 200:
+            dc = "ytd6"  # cumulative H1, for quarter derivation
         if dc == "other":
             continue
         key = (start, end)
@@ -2362,6 +2365,19 @@ def _fetch_companyfacts_series(ticker: str, taxonomy: str, concept: str, unit: s
             conflicts.add(key)
     for key in conflicts:
         best.pop(key, None)
+    # Derive quarters from cumulative YTD chains (Q1, H1, 9M, FY
+    # sharing a fiscal-year start), like _fc_quarterly. Cumulative
+    # filers otherwise show only Q1 points labelled quarterly.
+    chains: dict = {}
+    for (st, e), (_f, val, dc) in best.items():
+        if st is not None:
+            chains.setdefault(st, []).append((e, val))
+    derived: dict = {}
+    for chain in chains.values():
+        chain.sort()
+        for (pe, pv), (ce, cv) in zip(chain, chain[1:]):
+            if 80 <= (ce - pe).days <= 100:
+                derived.setdefault(ce, cv - pv)
     # Prefer one period class: instant, then quarterly, then annual.
     for want in ("instant", "qtr", "annual"):
         pts = sorted((e, val) for (_st, e), (_f, val, dc) in best.items() if dc == want)
@@ -2369,7 +2385,9 @@ def _fetch_companyfacts_series(ticker: str, taxonomy: str, concept: str, unit: s
             if want == "annual":
                 return "annual", pts[-8:], note
             if want == "qtr":
-                return "quarterly", pts[-12:], note
+                merged = dict(derived)
+                merged.update(dict(pts))  # reported quarters win
+                return "quarterly", sorted(merged.items())[-12:], note
             gaps = sorted((pts[i + 1][0] - pts[i][0]).days for i in range(len(pts) - 1))
             label = "quarterly" if gaps and gaps[len(gaps) // 2] <= 120 else "annual"
             return label, pts[-12:], note
@@ -3056,6 +3074,33 @@ def fetch_kpi(ticker: str) -> dict:
 
 
 _BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def grid_downscale(img, cols: int, rows: int):
+    """Peak-weighted downscale to a half-cell grid: each output
+    pixel mixes 0.75 peak brightness in its block with the mean, so
+    thin bright lines survive instead of averaging into background."""
+    import numpy as _np
+    from PIL import Image as _Image
+
+    arr = _np.asarray(img.convert("RGB"), dtype=_np.float32)
+    h, w = arr.shape[:2]
+    out_h, out_w = max(1, rows * 2), max(1, cols)
+    if h <= out_h and w <= out_w:
+        return img
+    # Pad to divisible blocks.
+    bh = math.ceil(h / out_h)
+    bw = math.ceil(w / out_w)
+    pad_h, pad_w = bh * out_h - h, bw * out_w - w
+    arr = _np.pad(arr, ((0, pad_h), (0, pad_w), (0, 0)))
+    blocks = arr.reshape(out_h, bh, out_w, bw, 3)
+    mean = blocks.mean(axis=(1, 3))
+    # Peak pixel per block via max brightness selection.
+    flat = blocks.reshape(out_h, bh * bw, out_w, 3)
+    brightest = flat.sum(axis=3).argmax(axis=1)
+    peak = _np.take_along_axis(flat, brightest[:, None, :, None], axis=1)[:, 0]
+    mixed = 0.75 * peak + 0.25 * mean
+    return _Image.fromarray(mixed.clip(0, 255).astype("uint8"))
 
 
 def _text_panel(title: str, pts: list, fmt_fn, width: int = 94, rows: int = 6) -> list[str]:
@@ -4699,16 +4744,16 @@ def render_kpi_screen(ticker, kpi_series, fc_data, out_path, tab="fundamentals",
         try:
             _, lines = render_fiscal_chart(ticker, fc_data, tmp_fc, tui=tui, view=tab)
             parts.append(tmp_fc)
-        except Exception:
-            pass
+        except Exception as e:
+            lines.append(f"  Note: fiscal chart failed ({type(e).__name__}: {e})")
     want_money = tab == "fundamentals"
     sel = [x for x in kpi_series if (x["fmt"] == "money") == want_money] or list(kpi_series)
     if sel:
         try:
             render_kpi_chart(ticker, sel, tmp_kpi, tui=tui)
             parts.append(tmp_kpi)
-        except Exception:
-            pass
+        except Exception as e:
+            lines.append(f"  Note: KPI chart failed ({type(e).__name__}: {e})")
     if not parts:
         raise ValueError(f"no KPI {tab} charts could be built from available data")
     imgs = [Image.open(p).convert("RGB") for p in parts]
@@ -5230,6 +5275,9 @@ class TerminalApp(App):
         st = Text()
         st.append(f" {now:%Y-%m-%d %H:%M:%S} ET  |  ", style=WHITE)
         st.append(status, style=GREEN if status == "US MARKET OPEN" else RED)
+        st.append(f"  |  charts: {CHART_RENDER_MODE}", style=WHITE)
+        if CHART_PROBE_ERROR:
+            st.append(f" (probe: {CHART_PROBE_ERROR})", style=RED)
         st.append("  |  holiday-agnostic check  |  q to quit", style=WHITE)
         self.query_one("#status").update(st)
 
@@ -5307,6 +5355,17 @@ class TerminalApp(App):
                     pass
                 max_img = max(10, self.size.height - 8 - cap_lines - 2)
                 img_rows = max(10, min(img_rows, rows, max_img))
+                if CHART_RENDER_MODE.startswith("halfcell"):
+                    try:
+                        from PIL import Image as _PILImage
+
+                        with _PILImage.open(png_path) as _im:
+                            small = grid_downscale(_im, self.size.width - 2, img_rows)
+                        small_path = png_path.with_name(png_path.stem + "-grid.png")
+                        small.save(small_path)
+                        self.query_one("#chart_img").image = str(small_path)
+                    except Exception as e:
+                        self._log(f"grid downscale failed ({e}); showing original")
                 wrap.styles.height = img_rows + cap_lines + 2
                 wrap.styles.display = "block"
                 return True
@@ -5590,7 +5649,9 @@ class TerminalApp(App):
         # unreadable pixel blocks. PNG still written for full-res.
         self._hide_chart()
         try:
-            panel_lines = kpi_text_panels(series, fc_data, tab)
+            term_w = self.size.width or 200
+            panel_w = max(60, (term_w - 8) // 2)
+            panel_lines = kpi_text_panels(series, fc_data, tab, width=panel_w)
         except Exception as e:
             panel_lines = [f"  (text panels failed: {e})"]
         self._log_lines(panel_lines)
